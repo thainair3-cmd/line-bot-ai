@@ -39,7 +39,12 @@ export const COMPANIES: Record<IssuerKey, Company> = {
 /** Default terms printed on every quote. */
 export const QUOTE_DEFAULTS = { validityDays: 3, payment: "เงินสด" } as const;
 
+/** The text must be just the company name: leftover text (e.g. a mistyped command) is an error. */
 export function parseIssuer(text: string): IssuerKey | null {
-  for (const c of Object.values(COMPANIES)) if (c.aliases.test(text)) return c.key;
+  for (const c of Object.values(COMPANIES)) {
+    if (!c.aliases.test(text)) continue;
+    const rest = text.replace(c.aliases, "").replace(/บริษัท|ไทยแน่|จำกัด|นะ|คะ|ค่ะ|ครับ|\s/g, "");
+    return rest ? null : c.key;
+  }
   return null;
 }

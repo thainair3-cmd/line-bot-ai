@@ -4,6 +4,7 @@ import {
   handleGroupText,
   quoteYYMM,
   sendDraftToAdminGroup,
+  splitCommands,
   type AdminDeps,
   type AdminStore,
   type ApprovedQuote,
@@ -127,6 +128,8 @@ test("ในกลุ่มแอดมิน ข้อความอื่น�
   await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
   assert.deepEqual(await t.say("สวัสดีค่ะ"), { handled: true, messages: [] });
   assert.deepEqual(await t.say("น้องแอดมิน ราคาท่อ"), { handled: true, messages: [] });
+  assert.deepEqual(await t.say("สวัสดีค่ะ
+ราคา วันนี้ขึ้นไหม"), { handled: true, messages: [] });
   assert.deepEqual(await t.say("ดู #1", OTHER), { handled: false, messages: [] });
   assert.match((await t.say("ส่วนลด #1 abc")).messages[0], /ตัวอย่าง: ส่วนลด #1 1-2=23% 3=43%/);
   assert.match((await t.say("ส่วนลด #1 5=10%")).messages[0], /ตัวอย่าง/); // only 3 lines
@@ -273,4 +276,83 @@ test("PDF ไม่สำเร็จ -> ยังอนุมัติ แจ�
   assert.match((await t.say("pdf BQ6911-9999")).messages[0], /^ไม่พบใบเสนอราคา/);
   assert.match((await t.say("pdf")).messages[0], /ตัวอย่าง: pdf BQ6911-0001/);
   assert.deepEqual(await t.say("pdf BQ6911-0001", OTHER), { handled: false, messages: [] });
+});
+
+test("แยกหลายคำสั่งในข้อความเดียว", () => {
+  const split = (t: string) => splitCommands(t)?.commands;
+  const three = ["ส่วนลด #2 ทั้งหมด=48%", "บริษัท #2 เครื่องเย็น", "อนุมัติ #2"];
+  assert.deepEqual(split(three.join(" ")), three);
+  assert.deepEqual(split(three.join("\n\n")), three);
+  assert.deepEqual(split("ส่วนลด 2 ทั้งหมด=48%บริษัท 2 เครื่องเย็นอนุมัติ 2"), ["ส่วนลด 2 ทั้งหมด=48%", "บริษัท 2 เครื่องเย็น", "อนุมัติ 2"]);
+  assert.deepEqual(split("ส่วนลด #2 1=23%\n3=43%"), ["ส่วนลด #2 1=23%\n3=43%"]); // continuation line
+  assert.deepEqual(split("อ้างอิง #2 โครงการ ราคา 5 ดาว บริษัท 3 แห่ง อนุมัติ #2"), ["อ้างอิง #2 โครงการ ราคา 5 ดาว บริษัท 3 แห่ง", "อนุมัติ #2"]);
+  assert.deepEqual(split("บริษัท #2 บริษัท ไทยแน่ วู่จิน จำกัด"), ["บริษัท #2 บริษัท ไทยแน่ วู่จิน จำกัด"]);
+  assert.deepEqual(split("อนุมัติ #2 pdf BQ6911-0001"), ["อนุมัติ #2", "pdf BQ6911-0001"]);
+  assert.equal(split("สวัสดีค่ะ อนุมัติ #2"), undefined);
+});
+
+async function adminReady(n = 1, opts?: { setupCode?: string; pdfFails?: boolean }) {
+  const t = setup(Array.from({ length: n }, (_, i) => makeRequest(i + 1)), opts);
+  await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
+  const req = (i = 1) => t.mem.requests.get(`QR-20261128-REQ${i}`)!;
+  return { ...t, req };
+}
+
+test("หลายคำสั่ง: แก้แล้วอนุมัติในข้อความเดียว (บรรทัดเดียว / หลายบรรทัด / อนุมัติมาก่อน) ตอบข้อความเดียว", async () => {
+  for (const text of [
+    "ส่วนลด #1 ทั้งหมด=48% บริษัท #1 เครื่องเย็น อนุมัติ #1",
+    "ส่วนลด #1 ทั้งหมด=48%\nบริษัท #1 เครื่องเย็น\nอนุมัติ #1",
+    "อนุมัติ #1 บริษัท #๑ เครื่องเย็น ส่วนลด#๑ ทั้งหมด=๔๘%",
+  ]) {
+    const t = await adminReady();
+    assert.deepEqual((await t.say(text)).messages, ["อนุมัติ BQ6911-0001 แล้วค่ะ\nhttps://bot.test/api/quote/t1"]);
+    assert.equal(t.mem.approved[0].issuer, "kreungyen");
+    assert.equal(t.mem.approved[0].subtotal, 18824); // 36,200 × 0.52
+    assert.equal(customerPushes(t.pushes).length, 1);
+  }
+});
+
+test("หลายคำสั่งโดยไม่อนุมัติ -> ร่างล่าสุดข้อความเดียว", async () => {
+  const t = await adminReady();
+  const { messages } = await t.say("ราคา #1 3=200 ส่วนลด #1 1-2=23% 3=43% อ้างอิง #1 PO-9 บริษัท #1 วู่จิน");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].match(/📋/g)!.length, 1);
+  assert.match(messages[0], /บริษัทผู้ออกใบ: วู่จิน\nอ้างอิง: PO-9/);
+  assert.match(messages[0], /100 เส้น × 200\.00 \(เดิม 120\.00\) ลด 43% = 11,400\.00/);
+  assert.equal(t.req().reference, "PO-9");
+  assert.equal(t.req().status, "pending");
+});
+
+test("หลายคำสั่ง: มีคำสั่งผิด -> หยุด ไม่บันทึก ไม่อนุมัติ และบอกคำสั่งที่ผิด", async () => {
+  const cases: [string, RegExp][] = [
+    ["บริษัท #1 วู่จิน ส่วนลด #1 9=10% อนุมัติ #1", /ผิดที่คำสั่ง "ส่วนลด #1 9=10%"/],
+    ["อนุมัติ #1 บริษัท #1 วู่จิน ราคา #1 abc", /ผิดที่คำสั่ง "ราคา #1 abc"/],
+    ["ส่วนลด #1 ทั้งหมด=10% อนุมัติ #1", /ผิดที่คำสั่ง "อนุมัติ #1"[\s\S]*ยังไม่ได้เลือกบริษัท/],
+    ["บริษัท #1 วู่จิน อนุมัติ #99", /ผิดที่คำสั่ง "อนุมัติ #99"[\s\S]*ไม่พบคำขอ #99/],
+    ["บริษัท #1 วู่จิน อนุมัติ", /ผิดที่คำสั่ง "อนุมัติ"/],
+    ["บริษัท #1 วู่จิน ส่วนลดด #1 1=10% อนุมัติ #1", /ผิดที่คำสั่ง "บริษัท #1 วู่จิน ส่วนลดด #1 1=10%"/],
+    ["บริษัท #1 วู่จิน\nลด #1 10%\nอนุมัติ #1", /ผิดที่คำสั่ง "บริษัท #1 วู่จิน ลด #1 10%"/],
+    ["อ้างอิง #1 PO-1\nลด #1 10%\nบริษัท #1 วู่จิน อนุมัติ #1", /ผิดที่คำสั่ง "อ้างอิง #1/],
+    ["ลด #1 10%\nบริษัท #1 วู่จิน\nอนุมัติ #1", /ผิดที่คำสั่ง "ลด #1 10%"/],
+    ["บริษัท #1 วู่จิน อนุมัติ #1 ยกเลิก #1", /ผิดที่คำสั่ง "ยกเลิก #1"[\s\S]*ซ้ำ/],
+    ["บริษัท #1 วู่จิน อนุมัติ #1 อนุมัติ #2", /ผิดที่คำสั่ง "อนุมัติ #2"/],
+  ];
+  for (const [text, expected] of cases) {
+    const t = await adminReady(2);
+    const { messages } = await t.say(text);
+    assert.equal(messages.length, 1, text);
+    assert.match(messages[0], expected);
+    assert.match(messages[0], /ยังไม่ได้ทำคำสั่งใดในข้อความนี้/);
+    assert.equal(t.mem.approved.length, 0, text);
+    assert.equal(t.req().status, "pending");
+    assert.equal(t.req().issuer, undefined);
+    assert.equal(t.req().items[0].discountPercent, undefined);
+    assert.equal(customerPushes(t.pushes).length, 0);
+  }
+  // A single approval with leftover text is not approved either.
+  const t = await adminReady();
+  await t.say("บริษัท #1 วู่จิน");
+  assert.match((await t.say("อนุมัติ #1 ลด 10%")).messages[0], /ตัวอย่าง: อนุมัติ #1/);
+  assert.equal(t.mem.approved.length, 0);
+  assert.match((await t.say("อนุมัติ #1 ค่ะ")).messages[0], /^อนุมัติ BQ6911-0001/);
 });

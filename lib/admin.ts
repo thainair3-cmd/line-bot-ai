@@ -202,6 +202,7 @@ export const HELP = [
   "ยกเลิก #12",
   "pdf BQ6911-0001  (สร้าง PDF ใหม่)",
   "ส่งลูกค้า BQ6911-0001  (ส่งใบเสนอราคาให้ลูกค้าอีกครั้ง)",
+  "พิมพ์หลายคำสั่งในข้อความเดียวได้",
 ].join("\n");
 
 const SETUP_RE = /^ตั้งเป็นกลุ่มแอดมิน\s*(\S+)\s*$/;
@@ -246,8 +247,11 @@ export type AdminResult = {
   handled: boolean;
   /** Reply in the group (empty = stay silent). */
   messages: string[];
+  /** The command was wrong (bad format, unknown id, no issuer...): stops a multi-command message. */
+  error?: true;
 };
 
+const fail = (text: string): AdminResult => ({ handled: true, messages: [text], error: true });
 const silent: AdminResult = { handled: true, messages: [] };
 const notMine: AdminResult = { handled: false, messages: [] };
 
@@ -264,10 +268,10 @@ export async function sendDraftToAdminGroup(req: QuoteRequest, deps: AdminDeps):
 async function handlePdfCommand(name: string, arg: string, deps: AdminDeps): Promise<AdminResult> {
   const say = (text: string): AdminResult => ({ handled: true, messages: [text] });
   const m = QUOTE_NO_RE.exec(arg.trim());
-  if (!m) return say(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${name} BQ6911-0001`);
+  if (!m) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${name} BQ6911-0001`);
   const quoteNo = `BQ${m[1]}-${m[2]}`;
   const q = await deps.store.getApproved(quoteNo);
-  if (!q) return say(`ไม่พบใบเสนอราคา ${quoteNo} ค่ะ`);
+  if (!q) return fail(`ไม่พบใบเสนอราคา ${quoteNo} ค่ะ`);
 
   if (name === "pdf") {
     const url = await deps.createPdf(q);
@@ -304,6 +308,151 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   if (!groupId || adminGroup !== groupId) return notMine;
 
   // Admin group: only commands get a reply; any other text is ignored.
+  const split = splitCommands(t);
+  if (!split) return silent;
+  // Chat that merely mentions a command word stays silent; with a real "#n" / BQ number it is an error.
+  if (split.prefix && !split.commands.some((c) => /#s*d|BQs*d/i.test(c))) return silent;
+  if (split.prefix) return fail(`ผิดที่คำสั่ง "${split.prefix}" ค่ะ ไม่รู้จักคำสั่งนี้ ${NOTHING_DONE}`);
+  if (split.commands.length > 1) return runBatch(split.commands, deps, now);
+  return runCommand(t, deps, now);
+}
+
+// ---- Several commands in one message ----
+
+const NOTHING_DONE = "ยังไม่ได้ทำคำสั่งใดในข้อความนี้ค่ะ";
+const MAX_FINAL_COMMANDS = 5; // each may create a PDF; the webhook has 30 seconds
+
+const KEYWORDS = "ส่วนลด|ราคา|บริษัท|อ้างอิง|อนุมัติ|ยกเลิก|ดู";
+const LINE_START_RE = new RegExp(`^(?:รายการรอ|(?:${KEYWORDS})(?=[\\s#\\d]|$)|(?:pdf|ส่งลูกค้า)(?=[\\s#]|BQ|$))`, "i");
+const INLINE_RE = new RegExp(
+  `(?:${KEYWORDS})\\s*#?\\s*\\d|(?:pdf|ส่งลูกค้า)\\s*#?\\s*BQ|(?<=\\s)(?:${KEYWORDS}|pdf|ส่งลูกค้า)(?=\\s*$)|(?<=\\s)รายการรอ`,
+  "gi",
+);
+// Inside "อ้างอิง #n <free text>" only an explicit "command #n" starts a new command.
+const INLINE_AFTER_REFERENCE_RE = new RegExp(`(?<=\\s)(?:(?:${KEYWORDS})\\s*#\\s*\\d|(?:pdf|ส่งลูกค้า)\\s*BQ)`, "gi");
+
+/** Splits a message into commands. null = no command at the start (ordinary chat). */
+export function splitCommands(text: string): { commands: string[]; prefix?: string } | null {
+  const commands: string[] = [];
+  let prefix = "";
+  const current = () => commands[commands.length - 1];
+  for (const raw of text.split("\n")) {
+    let line = raw.trim();
+    if (!line) continue;
+    if (LINE_START_RE.test(line) || (commands.length === 0 && !prefix && (COMMAND_RE.test(line) || PDF_COMMAND_RE.test(line)))) {
+      commands.push("");
+    } else if (commands.length === 0) {
+      prefix ||= line;
+      continue;
+    }
+    if (current()) line = `\n${line}`; // continues the previous command
+    for (;;) {
+      const isNew = !current();
+      const re = (isNew ? line : current()).startsWith("อ้างอิง") ? INLINE_AFTER_REFERENCE_RE : INLINE_RE;
+      const next = [...line.matchAll(re)].find((m) => !isNew || m.index > 0);
+      if (!next) {
+        commands[commands.length - 1] += line;
+        break;
+      }
+      commands[commands.length - 1] += line.slice(0, next.index).trimEnd();
+      line = line.slice(next.index);
+      commands.push("");
+    }
+  }
+  if (commands.length === 0) return null;
+  return prefix ? { commands, prefix } : { commands };
+}
+
+/** 0 = edits, 1 = views, 2 = approve / reject, 3 = PDF. Edits always run before approval. */
+function phase(command: string): number {
+  if (PDF_COMMAND_RE.test(command)) return 3;
+  const name = COMMAND_RE.exec(command)?.[1];
+  if (name === "อนุมัติ" || name === "ยกเลิก") return 2;
+  return name === "ดู" || name === "รายการรอ" ? 1 : 0;
+}
+
+/**
+ * Runs several commands as one unit: everything is checked against a copy first, and nothing is
+ * saved or approved unless every command is valid.
+ */
+async function runBatch(commands: string[], deps: AdminDeps, now: Date): Promise<AdminResult> {
+  const ordered = commands.map((text) => ({ text, phase: phase(text) })).sort((a, b) => a.phase - b.phase); // stable
+  const stop = (command: string, reason: string) =>
+    fail(`ผิดที่คำสั่ง "${command.replace(/\s+/g, " ").slice(0, 200)}" ค่ะ\n${reason}\n\n${NOTHING_DONE}`);
+
+  const changed = new Map<string, QuoteRequest>(); // requestId -> edited copy
+  const draftStore: AdminStore = {
+    ...deps.store,
+    getByShortId: async (n) => [...changed.values()].find((r) => r.shortId === n) ?? deps.store.getByShortId(n),
+    listPending: async () => (await deps.store.listPending()).map((r) => changed.get(r.requestId) ?? r),
+    saveRequest: async (r) => void changed.set(r.requestId, r),
+  };
+  const draftDeps: AdminDeps = { ...deps, store: draftStore };
+
+  const finals = ordered.filter((c) => c.phase >= 2);
+  if (finals.length > MAX_FINAL_COMMANDS) {
+    return stop(finals[MAX_FINAL_COMMANDS].text, `อนุมัติ/ยกเลิก/pdf/ส่งลูกค้า รวมกันได้ไม่เกิน ${MAX_FINAL_COMMANDS} คำสั่งต่อข้อความค่ะ`);
+  }
+
+  const drafts = new Map<string, string>(); // one (latest) text per quote
+  const views: string[] = [];
+  const closing = new Set<number>();
+  for (const c of ordered) {
+    if (c.phase <= 1) {
+      if (c.text.startsWith("อ้างอิง") && c.text.includes("\n")) return stop(c.text, "ข้อความอ้างอิงต้องอยู่ในบรรทัดเดียวค่ะ");
+      const r = await runCommand(c.text, draftDeps, now);
+      if (r.error) return stop(c.text, r.messages.join("\n"));
+      const id = /^\D+(\d+)/.exec(c.text)?.[1];
+      if (c.text.startsWith("รายการรอ")) views.push(r.messages.join("\n"));
+      else drafts.set(String(Number(id)), r.messages.join("\n"));
+    } else if (c.phase === 2) {
+      const r = await checkFinal(c.text, draftDeps);
+      if (r.error !== undefined) return stop(c.text, r.error);
+      if (closing.has(r.shortId)) return stop(c.text, `มีคำสั่งอนุมัติ/ยกเลิก #${r.shortId} ซ้ำค่ะ`);
+      closing.add(r.shortId);
+    } else {
+      const m = QUOTE_NO_RE.exec(PDF_COMMAND_RE.exec(c.text)![2].trim());
+      if (!m) return stop(c.text, "รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: pdf BQ6911-0001");
+      const quoteNo = `BQ${m[1]}-${m[2]}`;
+      if (!(await deps.store.getApproved(quoteNo))) return stop(c.text, `ไม่พบใบเสนอราคา ${quoteNo} ค่ะ`);
+    }
+  }
+
+  // Everything is valid: save the edits, then approve / reject, then PDFs.
+  for (const r of changed.values()) await deps.store.saveRequest(r);
+  const results: string[] = [];
+  for (const c of finals) {
+    const r = await runCommand(c.text, deps, now);
+    results.push(r.messages.join("\n"));
+    if (r.error) break;
+  }
+  for (const id of closing) drafts.delete(String(id)); // the result replaces the draft
+  // One message (split only if it exceeds LINE's 5,000-character limit).
+  return { handled: true, messages: chunkText([...views, ...drafts.values(), ...results].join("\n\n")) };
+}
+
+const POLITE_RE = /^(?:นะ)?(?:คะ|ค่ะ|ครับ|จ้า)?$/;
+
+/** Checks "อนุมัติ #n" / "ยกเลิก #n" without doing it. */
+async function checkFinal(command: string, deps: AdminDeps): Promise<{ shortId: number; error?: undefined } | { error: string }> {
+  const [, name, rest] = COMMAND_RE.exec(command)!;
+  const idm = ID_RE.exec(rest.trim());
+  if (!idm || !POLITE_RE.test(idm[2].trim())) return { error: `รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${name} #12` };
+  const shortId = Number(idm[1]);
+  const req = await deps.store.getByShortId(shortId);
+  if (!req) return { error: `ไม่พบคำขอ #${shortId} ค่ะ` };
+  if (req.status !== "pending") return { error: closedText(shortId, req) };
+  if (name === "อนุมัติ" && !req.issuer) return { error: noIssuerText(shortId) };
+  return { shortId };
+}
+
+const closedText = (shortId: number, r: QuoteRequest) =>
+  `คำขอ #${shortId} ${r.status === "approved" ? `อนุมัติแล้ว (${r.quoteNo})` : "ยกเลิกแล้ว"}ค่ะ`;
+const noIssuerText = (shortId: number) =>
+  `ยังไม่ได้เลือกบริษัทผู้ออกใบค่ะ พิมพ์ "บริษัท #${shortId} วู่จิน" หรือ "บริษัท #${shortId} เครื่องเย็น" ก่อนอนุมัตินะคะ`;
+
+/** One admin command. */
+async function runCommand(t: string, deps: AdminDeps, now: Date): Promise<AdminResult> {
   const pdfCmd = PDF_COMMAND_RE.exec(t);
   if (pdfCmd) return handlePdfCommand(pdfCmd[1].toLowerCase(), pdfCmd[2], deps);
   const cmd = COMMAND_RE.exec(t);
@@ -322,15 +471,13 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   }
 
   const idm = ID_RE.exec(rest.trim());
-  if (!idm) return { handled: true, messages: [HELP] };
+  if (!idm) return fail(HELP);
   const shortId = Number(idm[1]);
   const args = idm[2].trim();
   const found = await deps.store.getByShortId(shortId);
-  if (!found) return { handled: true, messages: [`ไม่พบคำขอ #${shortId} ค่ะ`] };
-  if (found.status !== "pending") {
-    const state = found.status === "approved" ? `อนุมัติแล้ว (${found.quoteNo})` : "ยกเลิกแล้ว";
-    return { handled: true, messages: [`คำขอ #${shortId} ${state}ค่ะ`] };
-  }
+  if (!found) return fail(`ไม่พบคำขอ #${shortId} ค่ะ`);
+  if (found.status !== "pending") return fail(closedText(shortId, found));
+  if ((name === "อนุมัติ" || name === "ยกเลิก") && !POLITE_RE.test(args)) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${name} #${shortId}`);
   let req = withTotals(found);
 
   const saveAndShow = async (next: QuoteRequest): Promise<AdminResult> => {
@@ -345,7 +492,7 @@ export async function handleGroupText(text: string, groupId: string | undefined,
 
     case "ส่วนลด": {
       const values = parseLineValues(args, req.items.length, "percent");
-      if (!values) return { handled: true, messages: [`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ส่วนลด #${shortId} 1-2=23% 3=43% หรือ ส่วนลด #${shortId} ทั้งหมด=20%`] };
+      if (!values) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ส่วนลด #${shortId} 1-2=23% 3=43% หรือ ส่วนลด #${shortId} ทั้งหมด=20%`);
       const items = req.items.map((i) => ({ ...i }));
       for (const v of values) items[v.line - 1].discountPercent = v.value;
       return saveAndShow({ ...req, items });
@@ -353,7 +500,7 @@ export async function handleGroupText(text: string, groupId: string | undefined,
 
     case "ราคา": {
       const values = parseLineValues(args, req.items.length, "price");
-      if (!values) return { handled: true, messages: [`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ราคา #${shortId} 3=1200 (ราคาต่อหน่วยก่อน VAT)`] };
+      if (!values) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ราคา #${shortId} 3=1200 (ราคาต่อหน่วยก่อน VAT)`);
       const items = req.items.map((i) => ({ ...i }));
       for (const v of values) {
         const item = items[v.line - 1];
@@ -365,12 +512,12 @@ export async function handleGroupText(text: string, groupId: string | undefined,
 
     case "บริษัท": {
       const issuer = parseIssuer(args);
-      if (!issuer) return { handled: true, messages: [`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: บริษัท #${shortId} วู่จิน หรือ บริษัท #${shortId} เครื่องเย็น`] };
+      if (!issuer) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: บริษัท #${shortId} วู่จิน หรือ บริษัท #${shortId} เครื่องเย็น`);
       return saveAndShow({ ...req, issuer });
     }
 
     case "อ้างอิง": {
-      if (!args) return { handled: true, messages: [`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: อ้างอิง #${shortId} PO-1234 (พิมพ์ - เพื่อลบ)`] };
+      if (!args) return fail(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: อ้างอิง #${shortId} PO-1234 (พิมพ์ - เพื่อลบ)`);
       return saveAndShow({ ...req, reference: args === "-" ? "" : args.slice(0, 200) });
     }
 
@@ -383,7 +530,7 @@ export async function handleGroupText(text: string, groupId: string | undefined,
 
     case "อนุมัติ": {
       if (!req.issuer) {
-        return { handled: true, messages: [`ยังไม่ได้เลือกบริษัทผู้ออกใบค่ะ พิมพ์ "บริษัท #${shortId} วู่จิน" หรือ "บริษัท #${shortId} เครื่องเย็น" ก่อนอนุมัตินะคะ`] };
+        return fail(noIssuerText(shortId));
       }
       const yymm = quoteYYMM(now);
       const quoteNo = formatQuoteNo(yymm, await deps.store.nextQuoteSeq(yymm));
