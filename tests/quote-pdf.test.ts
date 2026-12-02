@@ -1,3 +1,4 @@
+import { inflateSync } from "node:zlib";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { bahtText } from "../lib/baht-text.ts";
@@ -104,4 +105,23 @@ test("ลิงก์ PDF: token ถูก / ผิด / หมดอายุ /
   const down = { ...store, getQuoteNo: async () => Promise.reject(new Error("down")) };
   assert.equal((await serveQuotePdf(token, down)).status, 503);
   assert.equal((await serveQuotePdf(token, { ...store, openPdf: async () => null })).status, 503);
+});
+
+/** Number of glyph runs drawn on the pages (each piece of text is one BT...ET block). */
+function textBlocks(pdf: Buffer): number {
+  let n = 0;
+  for (let at = pdf.indexOf("stream\n"); at >= 0; at = pdf.indexOf("stream\n", at + 7)) {
+    try {
+      n += (inflateSync(pdf.subarray(at + 7)).toString("latin1").match(/\bBT\b/g) ?? []).length;
+    } catch {}
+  }
+  return n;
+}
+
+test("PDF ไม่มีเบอร์ -> ไม่มีบรรทัดโทร", async () => {
+  const q = makeQuote(1);
+  const withPhone = textBlocks((await renderQuotePdf(q)).pdf);
+  const without = textBlocks((await renderQuotePdf({ ...q, customer: { ...q.customer, phone: "" } })).pdf);
+  assert.ok(without > 10);
+  assert.equal(withPhone - without, 1);
 });

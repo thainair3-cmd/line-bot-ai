@@ -133,7 +133,7 @@ test("ไม่มีชื่อลูกค้า -> ถาม แล้วต
 test("ลูกค้าใหม่: ถามเฉพาะข้อที่ขาด บันทึกสมุด แล้วแก้ลูกค้าไม่สร้างซ้ำ", async () => {
   const t = setup([]);
   assert.match(await t.say("L 1/2 10 เส้น\nบจก. สยามคูลลิ่ง"), /ลูกค้าใหม่ “บจก\. สยามคูลลิ่ง”.*รบกวนแจ้งที่อยู่ และ เบอร์โทร/);
-  assert.match(await t.say("99/1 ถ.พระราม 2 เขตบางขุนเทียน กรุงเทพฯ 10150"), /รบกวนแจ้งเบอร์โทร$/);
+  assert.match(await t.say("99/1 ถ.พระราม 2 เขตบางขุนเทียน กรุงเทพฯ 10150"), /\nรบกวนแจ้งเบอร์โทรค่ะ \(ถ้าไม่มี พิมพ์ ไม่มี\)$/);
   assert.equal(Object.keys(t.book).length, 0);
   assert.match(await t.say("081-234-5678"), /บันทึกลูกค้าใหม่.*\n\n📝/);
   assert.equal(t.book["สยามคูลลิ่ง"].phone, "081-234-5678");
@@ -205,7 +205,11 @@ test("อนุมัติโดยไม่เลือกบริษัท /
   const t = setup();
   await t.say(`${THREE}\nดุสิต`);
   assert.match(await t.say("อนุมัติ"), /^ยังไม่ได้เลือกบริษัทผู้ออกใบ/);
-  const before = structuredClone(t.draft());
+  const current = () => {
+    const { retry: _, ...d } = structuredClone(t.draft());
+    return d;
+  };
+  const before = current();
   const cases: [string, RegExp][] = [
     ["ส่วนลด ทั้งหมด=10% อนุมัติ", /ผิดที่คำสั่ง "อนุมัติ"[\s\S]*ยังไม่ได้เลือกบริษัท/],
     ["บริษัท วู่จิน ส่วนลด 9=10% อนุมัติ", /ผิดที่คำสั่ง "ส่วนลด 9=10%"/],
@@ -221,7 +225,7 @@ test("อนุมัติโดยไม่เลือกบริษัท /
     const r = await t.say(text);
     assert.match(r, expected, text);
     assert.match(r, /ยังไม่ได้ทำคำสั่งใด/, text);
-    assert.deepEqual(t.draft(), before, text);
+    assert.deepEqual(current(), before, text);
   }
   assert.equal(t.approved.length, 0);
 });
@@ -268,4 +272,85 @@ test("ร่างแยกกันคนละพนักงาน, PDF ไ�
   t.opts.pdfFails = false;
   assert.match(await t.say("pdf BQ6911-0001"), /เปิดใบเสนอราคา/);
   assert.match(textOf(await addStaffItems(U, "ครึ่งนิ้วแบบแอล สิบ\nดุสิต", [{ query: "L 1/2", quantity: 10 }], t.deps)), /ดุสิต ไฮท์[\s\S]*10 เส้น/);
+});
+
+test('เลือกบริษัทแบบสั้น: "วู่จิน" / "วู่จิน อนุมัติ" / รวมกับคำสั่งอื่น', async () => {
+  for (const [text, issuer, subtotal] of [
+    ["วู่จิน อนุมัติ", "wujin", 142500],
+    ["อนุมัติ เครื่องเย็น", "kreungyen", 142500],
+    ["ส่วนลด ทั้งหมด=10% วู่จิน อนุมัติ", "wujin", 128250],
+    ["ส่วนลด ทั้งหมด=10%\nเครื่องเย็นค่ะ\nอนุมัติ", "kreungyen", 128250],
+    ["บริษัท วู่จิน อนุมัติ", "wujin", 142500],
+  ] as const) {
+    const t = setup();
+    await t.say(`${THREE}\nดุสิต`);
+    assert.match(await t.say(text), /เปิดใบเสนอราคา/, text);
+    assert.equal(t.approved[0].issuer, issuer, text);
+    assert.equal(t.approved[0].subtotal, subtotal, text);
+  }
+  const t = setup();
+  await t.say(`${THREE}\nดุสิต`);
+  assert.match(await t.say("เครื่องเย็น"), /บริษัทผู้ออกใบ: เครื่องเย็น/);
+  assert.match(await t.say("วู่จิน"), /บริษัทผู้ออกใบ: วู่จิน/);
+  assert.match(await t.say("วู่จิน เครื่องเย็น อนุมัติ"), /บริษัทเดียว/);
+  assert.equal(await t.raw("วู่จิน อยู่ที่ไหน"), null); // a question, not a choice
+  assert.equal(t.approved.length, 0);
+  assert.deepEqual(splitStaffMessage("ลูกค้า สยาม วู่จิน จำกัด").commands.map((c) => c.text), ["ลูกค้า สยาม วู่จิน จำกัด"]);
+  assert.deepEqual(splitStaffMessage("ลูกค้า ดุสิต วู่จิน อนุมัติ").commands.map((c) => c.text), ["ลูกค้า ดุสิต", "วู่จิน", "อนุมัติ"]);
+});
+
+test('"วู่จิน" หลังบอทเตือน -> เลือกแล้วอนุมัติต่อ (คำสั่งเดิมในข้อความไม่หาย)', async () => {
+  for (const [first, subtotal] of [["อนุมัติ", 142500], ["ส่วนลด ทั้งหมด=10% อนุมัติ", 128250]] as const) {
+    for (const reply of ["วู่จิน", "วู่จิน อนุมัติ", "บริษัท วู่จิน"]) {
+      const t = setup();
+      await t.say(`${THREE}\nดุสิต`);
+      assert.match(await t.say(first), /ยังไม่ได้เลือกบริษัท/);
+      assert.match(await t.say(reply), /เปิดใบเสนอราคา/, reply);
+      assert.equal(t.approved[0].subtotal, subtotal);
+    }
+  }
+  // Order + approve in one message, no draft yet.
+  const one = setup();
+  assert.match(await one.say(`${THREE}\nดุสิต\nอนุมัติ`), /ยังไม่ได้เลือกบริษัท/);
+  assert.match(await one.say("เครื่องเย็น"), /เปิดใบเสนอราคา/);
+  assert.equal(one.approved[0].items.length, 3);
+
+  // Any other message in between: the choice only selects.
+  const t = setup();
+  await t.say(`${THREE}\nดุสิต`);
+  await t.say("อนุมัติ");
+  assert.equal(await t.raw("ส่งต่างจังหวัดไหม"), null);
+  assert.match(await t.say("วู่จิน"), /บริษัทผู้ออกใบ: วู่จิน/);
+  assert.equal(t.approved.length, 0);
+});
+
+test('"วู่จิน" ตอนไม่มีร่าง -> ตอบ FAQ', async () => {
+  const t = setup();
+  assert.equal(await t.raw("วู่จิน"), null);
+  assert.equal(await t.raw("เครื่องเย็นค่ะ"), null);
+  assert.equal(t.drafts.size, 0);
+});
+
+test("ลูกค้าใหม่ไม่มีเบอร์: พร้อมที่อยู่ / ตอบ ไม่มี / ในข้อความแรก / เพิ่มเบอร์ภายหลัง", async () => {
+  const addr = "99 ถ.ทดสอบ กรุงเทพฯ";
+  const t = setup([]);
+  await t.say("L 1/2 10 เส้น\nบจก. ไร้สาย");
+  assert.match(await t.say(`${addr} ไม่มีเบอร์`), /ที่อยู่: 99 ถ\.ทดสอบ กรุงเทพฯ\nโทร: -/);
+  assert.deepEqual([t.book["ไร้สาย"].address, t.book["ไร้สาย"].phone], [addr, ""]);
+  assert.match(await t.say("แก้ลูกค้า เบอร์ 02-999-8888"), /โทร: 02-999-8888/);
+  assert.equal(Object.keys(t.book).length, 1);
+
+  for (const none of ["ไม่มี", "ไม่มีเบอร์", "-", "ไม่มีค่ะ"]) {
+    const a = setup([]);
+    await a.say("L 1/2 10 เส้น\nบจก. ไร้สาย");
+    assert.match(await a.say(addr), /รบกวนแจ้งเบอร์โทรค่ะ \(ถ้าไม่มี พิมพ์ ไม่มี\)$/);
+    assert.match(await a.say(none), /📝[\s\S]*โทร: -/, none);
+    assert.equal(a.book["ไร้สาย"].phone, "");
+  }
+  const b = setup([]);
+  assert.match(await b.say(`L 1/2 10 เส้น\nบจก. ไร้สาย\n${addr}\nไม่มีเบอร์`), /📝[\s\S]*โทร: -/);
+  const c = setup([]);
+  await c.say("L 1/2 10 เส้น\nบจก. ไร้สาย");
+  assert.match(await c.say("ไม่มีเบอร์"), /รบกวนแจ้งที่อยู่$/); // the address is still required
+  assert.match(await c.say(addr), /โทร: -/);
 });

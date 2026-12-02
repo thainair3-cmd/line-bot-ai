@@ -122,7 +122,7 @@ export function formatDraft(req: QuoteRequest): string {
     `📋 คำขอใบเสนอราคา #${id}`,
     `ลูกค้า: ${companyLine(c)}`,
     `ที่อยู่: ${c.address}`,
-    `โทร: ${c.phone}`,
+    `โทร: ${c.phone || "-"}`,
     `บริษัทผู้ออกใบ: ${req.issuer ? ISSUERS[req.issuer].label : "ยังไม่เลือก"}`,
     `อ้างอิง: ${req.reference || "-"}`,
     "",
@@ -230,7 +230,7 @@ export const HELP = [
   "ดู #12",
   "ส่วนลด #12 1-2=23% 3=43%  หรือ  ส่วนลด #12 ทั้งหมด=20%",
   "ราคา #12 3=1200",
-  "บริษัท #12 วู่จิน  หรือ  บริษัท #12 เครื่องเย็น",
+  "บริษัท #12 วู่จิน  หรือ  วู่จิน #12 / เครื่องเย็น #12",
   "อ้างอิง #12 ข้อความ",
   "อนุมัติ #12",
   "ยกเลิก #12",
@@ -322,10 +322,10 @@ async function handlePdfCommand(name: string, arg: string, deps: AdminDeps): Pro
  * admin commands in the admin group. Wrong/missing code: silent.
  */
 export async function handleGroupText(text: string, groupId: string | undefined, deps: AdminDeps): Promise<AdminResult> {
-  const t = toArabicDigits(text.trim());
+  const raw = toArabicDigits(text.trim());
   const now = deps.now?.() ?? new Date();
 
-  const setup = SETUP_RE.exec(t);
+  const setup = SETUP_RE.exec(raw);
   if (setup) {
     const expected = deps.setupCode?.trim();
     if (!groupId || !expected || !codeMatches(setup[1], expected)) return silent;
@@ -342,6 +342,7 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   if (!groupId || adminGroup !== groupId) return notMine;
 
   // Admin group: only commands get a reply; any other text is ignored.
+  const t = expandIssuerShortcut(raw);
   const split = splitCommands(t);
   if (!split) return silent;
   // Chat that merely mentions a command word stays silent; with a real "#n" / BQ number it is an error.
@@ -349,6 +350,18 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   if (split.prefix) return fail(`ผิดที่คำสั่ง "${split.prefix}" ค่ะ ไม่รู้จักคำสั่งนี้ ${NOTHING_DONE}`);
   if (split.commands.length > 1) return runBatch(split.commands, deps, now);
   return runCommand(t, deps, now);
+}
+
+/** "วู่จิน #3" -> "บริษัท #3 วู่จิน" */
+function expandIssuerShortcut(text: string): string {
+  return Object.values(ISSUERS).reduce(
+    (t, c) =>
+      t.replace(
+        new RegExp(`(?<=^|[\\s%])(?<!บริษัท\\s*(?:ไทยแน่\\s*)?)(?:ไทยแน่\\s*)?(?:${c.aliases.source})\\s*#\\s*(\\d+)`, "gi"),
+        (_, id: string) => `บริษัท #${id} ${c.label}`,
+      ),
+    text,
+  );
 }
 
 // ---- Several commands in one message ----

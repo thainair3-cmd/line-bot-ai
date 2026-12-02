@@ -355,3 +355,20 @@ test("หลายคำสั่ง: มีคำสั่งผิด -> ห�
   assert.equal(t.mem.approved.length, 0);
   assert.match((await t.say("อนุมัติ #1 ค่ะ")).messages[0], /^อนุมัติ BQ6911-0001/);
 });
+
+test('"เครื่องเย็น #1" ใช้แทน "บริษัท #1 เครื่องเย็น" และรวมกับคำสั่งอื่นได้', async () => {
+  const t = await adminReady(2);
+  assert.match((await t.say("เครื่องเย็น #1")).messages[0], /บริษัทผู้ออกใบ: เครื่องเย็น/);
+  assert.match((await t.say("วู่จิน#๑")).messages[0], /บริษัทผู้ออกใบ: วู่จิน/);
+  assert.match((await t.say("ส่วนลด #2 ทั้งหมด=10% เครื่องเย็น #2 อนุมัติ #2")).messages[0], /^อนุมัติ BQ6911-0001/);
+  assert.equal(t.mem.approved[0].issuer, "kreungyen");
+  assert.deepEqual(await t.say("วู่จิน"), { handled: true, messages: [] }); // no #: ordinary chat
+});
+
+test("ร่างในกลุ่มแอดมิน: ลูกค้าไม่มีเบอร์ แสดง โทร: -", async () => {
+  const req = makeRequest(1);
+  req.customer = { ...req.customer, phone: "" };
+  const t = setup([req]);
+  await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
+  assert.match(String(t.pushes[0].messages[0]), /\nโทร: -\n/);
+});

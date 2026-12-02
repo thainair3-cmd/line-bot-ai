@@ -1,11 +1,13 @@
 // Runs the real lib/chat.ts against fake Redis / Gemini / LINE / Blob to compare staff with customers.
-import { registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { PushMessage } from "../lib/admin.ts";
 
+// Newer than @types/node 20.
+const { registerHooks } = nodeModule as any;
 registerHooks({
-  resolve(spec, ctx, next) {
+  resolve(spec: string, ctx: unknown, next: (s: string, c: unknown) => unknown) {
     if (spec.startsWith(".") && !/\.\w+$/.test(spec)) {
       try {
         return next(`${spec}.ts`, ctx);

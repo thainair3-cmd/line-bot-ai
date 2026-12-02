@@ -20,12 +20,15 @@ import {
 } from "./admin.ts";
 import { CART_MAX_LINES, parseChoice, type OrderItem } from "./cart-ops.ts";
 import {
+  ASK_PHONE,
   extractCustomerRules,
   formatCustomer,
   hasAnyField,
   isEditCustomer,
   isQuoteTrigger,
   mergeDraft,
+  readCustomerInfo,
+  takeNoPhone,
   splitBranch,
   type Customer,
   type CustomerDraft,
@@ -65,6 +68,8 @@ export type StaffDraft = {
   /** Customer not in the book: collecting address and phone. */
   newCustomer?: CustomerDraft;
   editing?: boolean;
+  /** Approval just stopped because no issuer was chosen: "วู่จิน" continues with this message. */
+  retry?: { text: string; at: string };
   /** Another customer's order arrived while this draft is open: waiting for "ทิ้ง / เก็บ". */
   replace?: NewOrder;
 };
@@ -103,13 +108,14 @@ export const STAFF_REPLY = {
   askCustomer: "ออกใบในนามลูกค้ารายไหนคะ",
   noDraft: "ยังไม่มีร่างใบเสนอราคาค่ะ ส่งรายการสินค้าและชื่อลูกค้าได้เลย เช่น\nL 1/2 10 เส้น\nบจก. ตัวอย่าง",
   cancelled: "ทิ้งร่างใบเสนอราคาแล้วค่ะ",
-  noIssuer: 'ยังไม่ได้เลือกบริษัทผู้ออกใบค่ะ พิมพ์ "บริษัท วู่จิน" หรือ "บริษัท เครื่องเย็น" ก่อนอนุมัตินะคะ',
+  noIssuer: 'ยังไม่ได้เลือกบริษัทผู้ออกใบค่ะ พิมพ์ "วู่จิน" หรือ "เครื่องเย็น" เพื่อเลือกและอนุมัติต่อได้เลยค่ะ',
   noProducts: "ขออภัยค่ะ ตอนนี้อ่านรายการสินค้าไม่ได้ชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ",
   unavailable: "ขออภัยค่ะ ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ",
   useCommands: 'แก้ร่างด้วยคำสั่งได้เลยค่ะ: เพิ่ม <สินค้า จำนวน> | ลบ 2 | จำนวน 2=50 | ราคา 3=1200 | ส่วนลด ทั้งหมด=10% | ดู | ยกเลิก',
 } as const;
 const COMMAND_HELP =
-  "คำสั่ง: ส่วนลด ทั้งหมด=10% หรือ 1-2=23% | ราคา 3=1200 | จำนวน 2=50 | บริษัท วู่จิน หรือ เครื่องเย็น | อ้างอิง ข้อความ | เพิ่ม <สินค้า จำนวน> | ลบ 2 | แก้ลูกค้า | ดู | อนุมัติ | ยกเลิก";
+  "คำสั่ง: ส่วนลด ทั้งหมด=10% หรือ 1-2=23% | ราคา 3=1200 | จำนวน 2=50 | วู่จิน หรือ เครื่องเย็น (เลือกบริษัท) | อ้างอิง ข้อความ | เพิ่ม <สินค้า จำนวน> | ลบ 2 | แก้ลูกค้า | ดู | อนุมัติ | ยกเลิก";
+const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const NOTHING_DONE = "ยังไม่ได้ทำคำสั่งใดในข้อความนี้ค่ะ";
 
 // ---- Registration ----
@@ -135,7 +141,7 @@ export function formatStaffDraft(d: StaffDraft): string {
   return [
     "📝 ร่างใบเสนอราคา",
     ...(d.customer
-      ? [`ลูกค้า: ${companyLine(d.customer)}`, `ที่อยู่: ${d.customer.address}`, `โทร: ${d.customer.phone}`]
+      ? [`ลูกค้า: ${companyLine(d.customer)}`, `ที่อยู่: ${d.customer.address}`, `โทร: ${d.customer.phone || "-"}`]
       : ["ลูกค้า: ยังไม่ระบุ"]),
     `บริษัทผู้ออกใบ: ${d.issuer ? COMPANIES[d.issuer].label : "ยังไม่เลือก"}`,
     ...(d.reference ? [`อ้างอิง: ${d.reference}`] : []),
@@ -164,8 +170,10 @@ function question(d: StaffDraft, book: Book): string | null {
     return [`“${d.choose.name}” คือลูกค้ารายไหนคะ พิมพ์หมายเลข หรือ 0 = ลูกค้าใหม่`, ...options, ...more].join("\n");
   }
   if (d.newCustomer) {
-    const missing = [!d.newCustomer.address && "ที่อยู่", !d.newCustomer.phone && "เบอร์โทร"].filter(Boolean).join(" และ ");
-    return `ลูกค้าใหม่ “${d.newCustomer.companyName}” ยังไม่มีในสมุดรายชื่อค่ะ รบกวนแจ้ง${missing}`;
+    const needPhone = d.newCustomer.phone == null;
+    const intro = `ลูกค้าใหม่ “${d.newCustomer.companyName}” ยังไม่มีในสมุดรายชื่อค่ะ`;
+    if (d.newCustomer.address) return `${intro}\n${ASK_PHONE}`;
+    return `${intro} รบกวนแจ้งที่อยู่${needPhone ? " และ เบอร์โทร (ถ้าไม่มีเบอร์ พิมพ์ ไม่มีเบอร์)" : ""}`;
   }
   if (d.editing && d.customer) {
     return `ข้อมูลลูกค้าปัจจุบันค่ะ\n${formatCustomer(d.customer)}\n\nพิมพ์เฉพาะข้อมูลที่ต้องการแก้ได้เลยค่ะ (พิมพ์ "ยกเลิก" เพื่อไม่แก้)`;
@@ -176,7 +184,15 @@ function question(d: StaffDraft, book: Book): string | null {
 
 // ---- Working copy: nothing is stored until every step succeeded ----
 
-class CommandError extends Error {}
+class CommandError extends Error {
+  noIssuer = false;
+}
+
+function noIssuerError(): CommandError {
+  const err = new CommandError(STAFF_REPLY.noIssuer);
+  err.noIssuer = true;
+  return err;
+}
 
 class Work {
   draft: StaffDraft | null;
@@ -259,7 +275,7 @@ async function setNewCustomer(w: Work, d: StaffDraft, info: CustomerDraft): Prom
     w.notes.push('มีลูกค้ารายนี้ในสมุดแล้ว ใช้ข้อมูลเดิมค่ะ ถ้าต้องการเปลี่ยนพิมพ์ "แก้ลูกค้า"');
     return;
   }
-  if (!c.address || !c.phone) {
+  if (!c.address || info.phone == null) {
     d.newCustomer = info;
     return;
   }
@@ -299,8 +315,8 @@ async function editCustomer(w: Work, d: StaffDraft, update: CustomerDraft): Prom
   w.notes.push("แก้ข้อมูลลูกค้าในสมุดรายชื่อแล้วค่ะ");
 }
 
-const extractInfo = async (w: Work, text: string, current: CustomerDraft): Promise<CustomerDraft> =>
-  (await w.deps.extract(text, current)) ?? extractCustomerRules(text);
+const extractInfo = (w: Work, text: string, current: CustomerDraft, allowBareNoPhone = false): Promise<CustomerDraft> =>
+  readCustomerInfo(text, allowBareNoPhone, (t) => w.deps.extract(t, current));
 
 /** Whether an order for `name` belongs to the open draft's customer. */
 function sameCustomer(d: StaffDraft, name: string): boolean {
@@ -396,7 +412,7 @@ function checkApprove(d: StaffDraft): IssuerKey {
   if (d.pending.length > 0) throw new CommandError(`รายการ “${d.pending[0].query}” ยังไม่ครบค่ะ`);
   if (!d.customer) throw new CommandError("ข้อมูลลูกค้ายังไม่ครบค่ะ");
   if (d.items.length === 0) throw new CommandError("ร่างยังไม่มีรายการสินค้าค่ะ");
-  if (!d.issuer) throw new CommandError(STAFF_REPLY.noIssuer);
+  if (!d.issuer) throw noIssuerError();
   return d.issuer;
 }
 
@@ -412,6 +428,7 @@ async function runCommand(w: Work, c: StaffCommand): Promise<void> {
     case "ลูกค้าใหม่": {
       if (!c.args) throw bad("ลูกค้า บจก. ตัวอย่าง");
       const info = extractCustomerRules(c.args);
+      if (takeNoPhone(c.args, false).noPhone) info.phone = "";
       await setCustomerByName(w, w.draft ?? w.start(), c.args.split("\n")[0], { address: info.address, phone: info.phone }, c.name === "ลูกค้าใหม่");
       return;
     }
@@ -532,7 +549,9 @@ async function runCommands(userId: string, w: Work, commands: StaffCommand[], re
       return await fn();
     } catch (err) {
       if (!(err instanceof CommandError) || !batch) throw err;
-      throw new CommandError(`ผิดที่คำสั่ง "${text.replace(/\s+/g, " ").slice(0, 200)}" ค่ะ\n${err.message}\n\n${NOTHING_DONE}`);
+      const wrapped = new CommandError(`ผิดที่คำสั่ง "${text.replace(/\s+/g, " ").slice(0, 200)}" ค่ะ\n${err.message}\n\n${NOTHING_DONE}`);
+      wrapped.noIssuer = err.noIssuer;
+      throw wrapped;
     }
   };
   for (const c of commands) {
@@ -540,6 +559,8 @@ async function runCommands(userId: string, w: Work, commands: StaffCommand[], re
     if (bare && !POLITE_RE.test(c.args)) await guard(c.text, () => Promise.reject(new CommandError(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${c.name}`)));
     if (batch && (c.name === "ยกเลิก" || c.name === "pdf")) await guard(c.text, () => Promise.reject(new CommandError(`คำสั่ง ${c.name} ต้องส่งแยกข้อความเดียวค่ะ`)));
   }
+  const issuers = new Set(commands.filter((c) => c.name === "บริษัท").map((c) => parseIssuer(c.args)));
+  if (issuers.size > 1) await guard(commands.filter((c) => c.name === "บริษัท").at(-1)!.text, () => Promise.reject(new CommandError("เลือกบริษัทผู้ออกใบได้บริษัทเดียวค่ะ")));
   const first = commands[0];
   if (first.name === "pdf") return runPdf(first, w.deps);
   if (first.name === "ยกเลิก") {
@@ -565,9 +586,9 @@ async function runCommands(userId: string, w: Work, commands: StaffCommand[], re
           commands = commands.filter((c) => c !== named);
           await applyOrder(w, { ...order, name: named.args, forceNew: named.name === "ลูกค้าใหม่" }, commands.length > 0);
         } else await applyOrder(w, order, true);
-      } else if (w.draft?.newCustomer && !order.name && (o.address || o.phone)) {
+      } else if (w.draft?.newCustomer && !order.name && (o.address || o.phone !== undefined)) {
         await setNewCustomer(w, w.draft, mergeDraft(w.draft.newCustomer, order.info));
-      } else if (named && !order.name && (o.address || o.phone)) {
+      } else if (named && !order.name && (o.address || o.phone !== undefined)) {
         commands = commands.filter((c) => c !== named);
         await setCustomerByName(w, w.draft ?? w.start(), named.args, order.info, named.name === "ลูกค้าใหม่");
       } else if (order.name && w.draft && !w.draft.customer) {
@@ -645,9 +666,12 @@ async function answer(w: Work, text: string): Promise<boolean> {
   }
   if (isQuestion(text)) return false;
   if (d.newCustomer) {
-    const { address, phone, branch } = await extractInfo(w, text, d.newCustomer);
-    if (!address && !phone && !branch) return false;
-    await setNewCustomer(w, d, mergeDraft(d.newCustomer, { address, phone, branch }));
+    const { address, phone, branch } = await extractInfo(w, text, d.newCustomer, d.newCustomer.phone == null);
+    if (!address && phone === undefined && !branch) return false;
+    // The phone is asked for once: other details sent in reply to that question mean "no phone".
+    const phoneAsked = Boolean(d.newCustomer.address) && d.newCustomer.phone == null;
+    const merged = mergeDraft(d.newCustomer, { address, phone, branch });
+    await setNewCustomer(w, d, phoneAsked && merged.phone == null ? { ...merged, phone: "" } : merged);
     return true;
   }
   if (d.editing && d.customer) {
@@ -701,8 +725,39 @@ export function handleStaffText(userId: string, rawText: string, deps: StaffDeps
     }
 
     const w = new Work(await deps.store.loadDraft(userId), deps);
-    const { commands, rest } = splitStaffMessage(text);
-    if (commands.length > 0) return runCommands(userId, w, commands, rest);
+    let message = text;
+    let { commands, rest } = splitStaffMessage(message);
+
+    // Right after the "no issuer" warning, choosing the issuer continues with that message.
+    const retry = w.draft?.retry;
+    if (w.draft && retry) {
+      delete w.draft.retry;
+      const issuer = commands.find((c) => c.name === "บริษัท");
+      const onlyIssuer = issuer && !rest && commands.every((c) => c.name === "บริษัท" || c.name === "อนุมัติ");
+      if (onlyIssuer && parseIssuer(issuer.args) && w.now.getTime() - Date.parse(retry.at) <= RETRY_WINDOW_MS) {
+        message = `${retry.text}\n${commands.filter((c) => c.name === "บริษัท").map((c) => c.text).join("\n")}`;
+        ({ commands, rest } = splitStaffMessage(message));
+      }
+      await deps.store.saveDraft(userId, w.draft); // the warning counts for one message only
+    }
+
+    // Without a draft (or an order in the same message) "วู่จิน" is an ordinary question.
+    if (!w.draft && commands.length > 0 && commands.every((c) => c.shortIssuer)) {
+      const isOrder = rest !== "" && parseStaffOrder(rest, (await deps.products()) ?? []).isOrder;
+      if (!isOrder) return null;
+    }
+    if (commands.length > 0) {
+      const before = w.draft ? structuredClone(w.draft) : null;
+      try {
+        return await runCommands(userId, w, commands, rest);
+      } catch (err) {
+        if (err instanceof CommandError && err.noIssuer) {
+          const d = before ?? new Work(null, deps).start();
+          await deps.store.saveDraft(userId, { ...d, retry: { text: message, at: w.now.toISOString() } });
+        }
+        throw err;
+      }
+    }
     if (isEditCustomer(text)) return runCommands(userId, w, [{ name: "แก้ลูกค้า", args: "", text }], "");
     if (isQuoteTrigger(text)) return show(w, true); // staff never send requests to the admin group
 

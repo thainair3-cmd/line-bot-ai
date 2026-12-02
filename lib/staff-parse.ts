@@ -1,6 +1,6 @@
 // Reads staff messages (no AI): order lines, customer lines and draft commands.
 // Imports use .ts extensions so `node --test` can load this file without a bundler.
-import { looksLikeAddress, PHONE_RE, COMPANY_HINT_RE } from "./checkout.ts";
+import { looksLikeAddress, takeNoPhone, PHONE_RE, COMPANY_HINT_RE } from "./checkout.ts";
 import { COMPANIES } from "./companies.ts";
 import { matchProducts, tokenize, type Product } from "./match.ts";
 import { QTY_UNIT_RE, SEPARATOR_RE, UNITS, cleanQuery, parseOrderText } from "./order-parse.ts";
@@ -15,7 +15,7 @@ export type StaffOrder = {
   /** Lines that are not products: the customer's name. */
   names: string[];
   address?: string;
-  phone?: string;
+  phone?: string; // "" = said there is none
   /** N of "อย่างละ N". */
   each?: number;
   isOrder: boolean;
@@ -28,8 +28,8 @@ const COMMAND_LIKE_RE = /[=%]|^(?:ส่วนลด|ลด|ราคา|อน�
 
 const toNumber = (s: string) => Number(s.replace(/,/g, ""));
 export const cleanName = (s: string) =>
-  s
-    .replace(/^(?:ชื่อ)?ลูกค้า(?:ใหม่)?\s*[:：]?\s*/, "")
+  takeNoPhone(s, false)
+    .text    .replace(/^(?:ชื่อ)?ลูกค้า(?:ใหม่)?\s*[:：]?\s*/, "")
     .replace(/\s*(?:นะ)?(?:ค่ะ|คะ|ครับ)\s*$/, "")
     .replace(/\s+/g, " ")
     .trim()
@@ -52,7 +52,8 @@ export function parseStaffOrder(text: string, products: Product[]): StaffOrder {
   let each: number | null = null;
   let hasQuantity = false;
   let itemLines = 0;
-  const lines = text
+  const { text: withoutNoPhone, noPhone } = takeNoPhone(text.replace(/^\s*[-–—_=*]+\s*$/gm, ""), true); // "---" lines are separators
+  const lines = withoutNoPhone
     .split("\n")
     .map((l) => l.replace(/^\s*(?:[-•*]|\d{1,2}[.)](?=\s))\s*/, "").trim())
     .filter(Boolean);
@@ -106,6 +107,7 @@ export function parseStaffOrder(text: string, products: Product[]): StaffOrder {
   }
   if (each !== null) for (const w of waiting) w.quantity = each;
 
+  if (noPhone) out.phone ??= "";
   if (each !== null) out.each = each;
   out.names = out.names.filter(Boolean);
   out.isOrder =
@@ -131,7 +133,8 @@ export function parseQuantityAnswer(text: string): { quantity: number; all: bool
 
 export type StaffCommandName =
   | "ส่วนลด" | "ราคา" | "จำนวน" | "บริษัท" | "อ้างอิง" | "เพิ่ม" | "ลบ" | "แก้ลูกค้า" | "ลูกค้า" | "ลูกค้าใหม่" | "ดู" | "อนุมัติ" | "ยกเลิก" | "pdf";
-export type StaffCommand = { name: StaffCommandName; args: string; text: string };
+/** shortIssuer: just "วู่จิน" / "เครื่องเย็น" without "บริษัท". */
+export type StaffCommand = { name: StaffCommandName; args: string; text: string; shortIssuer?: true };
 
 const ISSUER = Object.values(COMPANIES)
   .map((c) => `(?:${c.aliases.source})`)
@@ -154,10 +157,20 @@ const INLINE_AFTER_REFERENCE_RE = new RegExp(
   String.raw`(?<=\s)(?:(?:ส่วนลด|ราคา|จำนวน)\s*${LINES}\s*=|${ISSUER_COMMAND}|อนุมัติ\s*$)`,
   "gi",
 );
+const NEXT_COMMAND = String.raw`(?:${VALUE_COMMANDS}|${ISSUER_COMMAND}|อ้างอิง\s|เพิ่ม\s|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้า(?:ใหม่)?\s|(?:ดู|อนุมัติ|ยกเลิก)(?:ค่ะ|ครับ)?(?=\s|$)|${ISSUER})`;
+// "วู่จิน" counts only on its own: "วู่จิน อยู่ที่ไหน" is a question, "สยาม วู่จิน จำกัด" a customer.
+const SHORT_ISSUER = String.raw`(?:ไทยแน่\s*)?(?:${ISSUER})(?:\s*(?:นะ)?(?:ค่ะ|คะ|ครับ))?`;
+const SHORT_START_RE = new RegExp(String.raw`^${SHORT_ISSUER}\s*(?=$|${NEXT_COMMAND})`, "i");
+const NOT_AFTER_COMPANY = String.raw`(?<!บริษัท\s*(?:ไทยแน่\s*)?)`;
+const SHORT_INLINE_RE = new RegExp(String.raw`(?<=[\s%])${NOT_AFTER_COMPANY}${SHORT_ISSUER}(?=\s*$|\s+${NEXT_COMMAND})`, "gi");
+// After free text (customer, product, reference) it must be followed by another command.
+const SHORT_AFTER_TEXT_RE = new RegExp(String.raw`(?<=\s)${NOT_AFTER_COMPANY}${SHORT_ISSUER}(?=\s+${NEXT_COMMAND})`, "gi");
+
 const NAME_RE = /^(ส่วนลด|ราคา|จำนวน|บริษัท|อ้างอิง|เพิ่ม|ลบ|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่|ลูกค้า|ดู|อนุมัติ|ยกเลิก|pdf)\s*[:：]?\s*([\s\S]*)$/i;
 
 function toCommand(text: string): StaffCommand {
-  const m = NAME_RE.exec(text)!;
+  const m = NAME_RE.exec(text);
+  if (!m) return { name: "บริษัท", args: text, text, shortIssuer: true };
   const name = (m[1].startsWith("แก้") ? "แก้ลูกค้า" : m[1].toLowerCase()) as StaffCommandName;
   return { name, args: m[2].trim(), text };
 }
@@ -170,7 +183,7 @@ export function splitStaffMessage(text: string): { commands: StaffCommand[]; res
     let line = raw.trim();
     if (!line) continue;
     // "ดู ราคา ..." / "ดูให้หน่อย": only the bare word is a command.
-    let inCommand = START_RE.test(line) && !(isQuestion(line) && !/=/.test(line) && /^(?:ดู|เพิ่ม|ลูกค้า|ยกเลิก|อนุมัติ)/.test(line));
+    let inCommand = SHORT_START_RE.test(line) || START_RE.test(line) && !(isQuestion(line) && !/=/.test(line) && /^(?:ดู|เพิ่ม|ลูกค้า|ยกเลิก|อนุมัติ)/.test(line));
     // A line of only values continues the command above ("ส่วนลด 1=23%" / "3=43%").
     if (!inCommand && commands.length > 0 && /^(?:ส่วนลด|ราคา|จำนวน)/.test(commands[commands.length - 1]) && /^(?:ทั้งหมด|[\d\s,.=%-])+$/.test(line)) {
       commands[commands.length - 1] += ` ${line}`;
@@ -179,7 +192,10 @@ export function splitStaffMessage(text: string): { commands: StaffCommand[]; res
     if (inCommand && /^ดู\s+\S/.test(line) && ![...line.matchAll(INLINE_RE)].some((m) => m.index > 0)) inCommand = false;
     for (;;) {
       const re = inCommand && /^อ้างอิง/.test(line) ? INLINE_AFTER_REFERENCE_RE : INLINE_RE;
-      const next = [...line.matchAll(re)].find((m) => m.index > 0);
+      const freeText = !inCommand || /^(?:อ้างอิง|เพิ่ม|ลูกค้า|แก้)/.test(line);
+      const next = [...line.matchAll(re), ...line.matchAll(freeText ? SHORT_AFTER_TEXT_RE : SHORT_INLINE_RE)]
+        .filter((m) => m.index > 0)
+        .sort((a, b) => a.index - b.index)[0];
       const part = (next ? line.slice(0, next.index) : line).trim();
       if (part) (inCommand ? commands : rest).push(part);
       if (!next) break;

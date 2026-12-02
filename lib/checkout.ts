@@ -8,8 +8,9 @@ export type Customer = {
   companyName: string;
   branch: string; // "สำนักงานใหญ่" or "สาขา ..."
   address: string;
-  phone: string;
+  phone: string; // "" = the customer has no phone
 };
+/** phone: undefined = not asked yet, "" = the customer said there is none. */
 export type CustomerDraft = Partial<Customer>;
 
 /**
@@ -106,27 +107,62 @@ export const isEditCustomer = (text: string) => EDIT_CUSTOMER_RE.test(text);
 const clean = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
 
 export function missingFields(d: CustomerDraft): (keyof Customer)[] {
-  return FIELDS.filter((f) => !clean(d[f]));
+  return FIELDS.filter((f) => (f === "phone" ? d.phone == null : !clean(d[f])));
 }
 
-/** Non-empty values in `update` replace the draft's. */
+/** The phone is asked for once: other details sent in reply to that question mean "no phone". */
+function phoneAskedOnce(before: CustomerDraft, after: CustomerDraft): CustomerDraft {
+  const missing = missingFields(before);
+  return missing.length === 1 && missing[0] === "phone" && after.phone == null ? { ...after, phone: "" } : after;
+}
+
+/** Non-empty values in `update` replace the draft's; phone "" (no phone) counts as a value. */
 export function mergeDraft(draft: CustomerDraft, update: CustomerDraft): CustomerDraft {
   const out: CustomerDraft = { ...draft };
   for (const f of FIELDS) {
     const v = clean(update[f]);
     if (v) out[f] = v;
   }
+  if (update.phone === "") out.phone = "";
   return out;
 }
 
 export function hasAnyField(d: CustomerDraft): boolean {
-  return FIELDS.some((f) => clean(d[f]));
+  return d.phone === "" || FIELDS.some((f) => clean(d[f]));
 }
 
 export function formatCustomer(d: CustomerDraft): string {
   const company = [clean(d.companyName), clean(d.branch) ? `(${clean(d.branch)})` : ""].filter(Boolean).join(" ");
   return [`ชื่อบริษัท: ${company || "-"}`, `ที่อยู่: ${clean(d.address) || "-"}`, `เบอร์โทร: ${clean(d.phone) || "-"}`].join("\n");
 }
+
+// "ไม่มีเบอร์", "เบอร์โทร: ไม่มี", "โทร -", and "3. -" in the numbered template.
+const NO_PHONE_RE =
+  /ไม่มี\s*(?:เบอร์(?:โทร(?:ศัพท์)?)?|โทร(?:ศัพท์)?)(?:\s*(?:นะ)?(?:ค่ะ|คะ|ครับ))?|(?:เบอร์(?:โทร(?:ศัพท์)?)?|โทร(?:ศัพท์)?)\s*[:：.]?\s*(?:ไม่มี(?:\s*(?:นะ)?(?:ค่ะ|คะ|ครับ))?|-+)(?=\s|$)|^\s*3\s*[.)]\s*(?:ไม่มี|-+)\s*$/gm;
+// The whole line is just "ไม่มี" / "-": an answer to the phone question.
+const BARE_NO_PHONE_RE = /^\s*(?:ไม่มี|-+)\s*(?:นะ)?(?:ค่ะ|คะ|ครับ)?\s*$/gm;
+
+/** Removes "no phone" wording from the text and reports whether there was any. */
+export function takeNoPhone(text: string, allowBare: boolean): { text: string; noPhone: boolean } {
+  if (PHONE_RE.test(text)) return { text, noPhone: false };
+  let rest = text.replace(NO_PHONE_RE, " ");
+  if (allowBare) rest = rest.replace(BARE_NO_PHONE_RE, " ");
+  return rest === text ? { text, noPhone: false } : { text: rest.trim(), noPhone: true };
+}
+
+/** Customer details in a message: `extract` (Gemini), or the rules when it is unavailable. */
+export async function readCustomerInfo(
+  message: string,
+  allowBareNoPhone: boolean,
+  extract: (text: string) => Promise<CustomerDraft | null>,
+): Promise<CustomerDraft> {
+  const { text, noPhone } = takeNoPhone(message, allowBareNoPhone);
+  const out: CustomerDraft = text.trim() ? { ...((await extract(text)) ?? extractCustomerRules(text)) } : {};
+  if (noPhone && !out.phone) out.phone = "";
+  return out;
+}
+
+export const ASK_PHONE = "รบกวนแจ้งเบอร์โทรค่ะ (ถ้าไม่มี พิมพ์ ไม่มี)";
 
 export const PHONE_RE = /(?:\+66[\s-]?|0)\d(?:[\s-]?\d){7,8}(?!\d)/;
 export const COMPANY_HINT_RE = /บริษัท|บจก|หจก|ห้างหุ้นส่วน|ร้าน|co\.|ltd|limited|company|corporation/i;
@@ -191,8 +227,10 @@ export function extractCustomerRules(text: string): CustomerDraft {
 // ---- Messages ----
 
 function askMissing(d: CustomerDraft): string {
-  const missing = missingFields(d).map((f) => FIELD_LABELS[f]);
-  return `ขอข้อมูลเพิ่มอีกนิดนะคะ รบกวนแจ้ง${missing.join(" และ ")}ค่ะ`;
+  const fields = missingFields(d);
+  if (fields.length === 1 && fields[0] === "phone") return ASK_PHONE;
+  const hint = fields.includes("phone") ? " (ถ้าไม่มีเบอร์ พิมพ์ ไม่มีเบอร์)" : "";
+  return `ขอข้อมูลเพิ่มอีกนิดนะคะ รบกวนแจ้ง${fields.map((f) => FIELD_LABELS[f]).join(" และ ")}ค่ะ${hint}`;
 }
 
 function confirmMessages(d: CustomerDraft, cart: Cart, purpose: CheckoutState["purpose"]): string[] {
@@ -318,6 +356,6 @@ export function continueCheckout(
 
     case "collecting":
       if (!hasAnyField(extracted)) return { passThrough: true, messages: [] };
-      return collect(mergeDraft(state.draft, extracted));
+      return collect(phoneAskedOnce(state.draft, mergeDraft(state.draft, extracted)));
   }
 }

@@ -122,8 +122,10 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
     put(line, M + 14, y);
     y += LINE;
   }
-  put(`โทร. ${c.phone}`, M, y);
-  y += LINE;
+  if (c.phone) {
+    put(`โทร. ${c.phone}`, M, y);
+    y += LINE;
+  }
 
   let iy = infoTop;
   const info: [string, string][] = [

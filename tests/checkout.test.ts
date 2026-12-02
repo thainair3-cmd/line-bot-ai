@@ -96,7 +96,7 @@ test("ลูกค้าใหม่ ขาดเบอร์โทร -> ถา
   const start = startCheckout(CART, null);
   const step = send(start.state!, "บริษัท ไทยแน่ จำกัด สาขา บางนา\n99/1 ถ.พระราม 2 แขวงแสมดำ เขตบางขุนเทียน กรุงเทพฯ 10150", null);
   assert.equal(step.state?.stage, "collecting");
-  assert.deepEqual(step.messages, ["ขอข้อมูลเพิ่มอีกนิดนะคะ รบกวนแจ้งเบอร์โทรค่ะ"]);
+  assert.deepEqual(step.messages, ["รบกวนแจ้งเบอร์โทรค่ะ (ถ้าไม่มี พิมพ์ ไม่มี)"]);
   assert.equal(step.state?.draft.branch, "สาขา บางนา");
 
   const step2 = send(step.state!, "02-123-4567 ค่ะ", null);
@@ -155,4 +155,27 @@ test("ยกเลิก: ออกจากขั้นตอน ตะกร�
   assert.deepEqual(r.messages, [CHECKOUT_REPLY.cancelled]);
   assert.equal(r.state, null);
   assert.equal(r.clearCart, undefined);
+});
+
+test("ลูกค้าทั่วไป: เบอร์โทรไม่บังคับ ถามครั้งเดียว", async () => {
+  const { readCustomerInfo, continueCheckout: next, missingFields: missing } = await import("../lib/checkout.ts");
+  const cart = { lines: [{ code: "A", name: "ท่อ", unit: "เส้น", price: 100, quantity: 1 }], pending: [] };
+  const ctx = { cart, customer: null, userId: "U1" };
+  const base = { companyName: "บจก. ไร้สาย", branch: "สำนักงานใหญ่", address: "99 ถ.ทดสอบ กรุงเทพฯ" };
+  const state = { stage: "collecting" as const, purpose: "quote" as const, draft: base };
+  assert.deepEqual(missing(base), ["phone"]);
+  const ask = next({ ...state, draft: { companyName: base.companyName, branch: base.branch } }, "x", { address: base.address }, ctx);
+  assert.deepEqual(ask.messages, ["รบกวนแจ้งเบอร์โทรค่ะ (ถ้าไม่มี พิมพ์ ไม่มี)"]);
+  for (const text of ["ไม่มี", "ไม่มีเบอร์ค่ะ", "-"]) {
+    const info = await readCustomerInfo(text, true, async () => assert.fail("no AI needed"));
+    const step = next(state, text, info, ctx);
+    assert.equal(step.state!.stage, "confirm", text);
+    assert.match(step.messages[0], /เบอร์โทร: -/);
+    const done = next(step.state!, "ยืนยัน", {}, ctx);
+    assert.equal(done.quote!.customer.phone, "");
+  }
+  assert.deepEqual(await readCustomerInfo("99 ถ.ทดสอบ กรุงเทพฯ ไม่มีเบอร์", true, async () => null), { address: "99 ถ.ทดสอบ กรุงเทพฯ", phone: "" });
+  assert.deepEqual(await readCustomerInfo("ไม่มี", false, async () => null), {}); // only as an answer to the phone question
+  // Another detail instead of a phone: not asked again.
+  assert.equal(next(state, "x", { address: "1 ถ.ใหม่" }, ctx).state!.stage, "confirm");
 });

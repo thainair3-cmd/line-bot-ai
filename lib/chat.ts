@@ -22,10 +22,10 @@ import { isStaff, staffDeps } from "./staff-redis";
 import { STAFF_REPLY, addStaffItems, handleStaffRegistration, handleStaffText, showStaffDraft } from "./staff";
 import {
   continueCheckout,
-  extractCustomerRules,
   isEditCustomer,
   isQuoteTrigger,
   needsExtraction,
+  readCustomerInfo,
   startCheckout,
   startEditCustomer,
   type CheckoutState,
@@ -92,7 +92,8 @@ async function handleCheckout(
     let extracted = {};
     if (needsExtraction(state, text)) {
       // Gemini reads the details; if it fails, the rule-based reader takes over.
-      extracted = (await askCustomerInfo(text, state.draft, deadline())) ?? extractCustomerRules(text);
+      const allowBareNoPhone = state.stage === "collecting" && state.draft.phone == null;
+      extracted = await readCustomerInfo(text, allowBareNoPhone, (t) => askCustomerInfo(t, state.draft, deadline()));
     }
     step = continueCheckout(state, text, extracted, { cart, customer, userId });
   } else if (isQuoteTrigger(text)) {
