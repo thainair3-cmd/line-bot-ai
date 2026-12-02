@@ -18,13 +18,12 @@ const LINE = 16;
 type Align = "left" | "right" | "center";
 const COLS: { title: string; w: number; align: Align }[] = [
   { title: "ลำดับ", w: 30, align: "center" },
-  { title: "รหัสสินค้า", w: 66, align: "left" },
-  { title: "รายการ", w: 176, align: "left" },
+  { title: "รายการ", w: 219.28, align: "left" },
   { title: "จำนวน", w: 46, align: "right" },
   { title: "หน่วย", w: 38, align: "center" },
-  { title: "ราคา/หน่วย", w: 60, align: "right" },
-  { title: "ส่วนลด %", w: 43, align: "right" },
-  { title: "จำนวนเงิน", w: 64.28, align: "right" },
+  { title: "ราคา/หน่วย", w: 62, align: "right" },
+  { title: "ส่วนลด %", w: 56, align: "right" },
+  { title: "จำนวนเงิน", w: 72, align: "right" },
 ];
 
 /**
@@ -109,7 +108,7 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
   put("ใบเสนอราคา / QUOTATION", M, y, { font: "B", size: 16, w: RIGHT - M, align: "center" });
   y += 32;
 
-  const infoX = 368;
+  const infoX = 342;
   const leftW = infoX - M - 24;
   const infoTop = y;
   put("ถึง", M, y);
@@ -134,8 +133,8 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
     ["ยืนราคา", `${q.validityDays} วัน จากวันที่ในใบเสนอราคา`],
     ["เงื่อนไขชำระเงิน", q.payment],
   ];
+  const x = infoX + 92;
   for (const [label, value] of info) {
-    const x = label === "ยืนราคา" ? infoX + 44 : infoX + 92;
     put(label, infoX, iy);
     for (const line of wrap(value, RIGHT - x)) {
       put(line, x, iy, { font: label === "เลขที่ใบเสนอราคา" ? "B" : "R" });
@@ -171,10 +170,9 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
   q.items.forEach((item, i) => {
     const cells: string[][] = [
       [String(i + 1)],
-      wrap(item.code, COLS[1].w - 4),
-      wrap(item.name, COLS[2].w - 6),
+      wrap(item.name, COLS[1].w - 6),
       [formatQuantity(item.quantity)],
-      wrap(item.unit, COLS[4].w - 4),
+      wrap(item.unit, COLS[3].w - 4),
       [formatBaht(item.unitPrice)],
       [item.discountPercent ? formatQuantity(item.discountPercent) : ""],
       [formatBaht(item.lineTotal)],
@@ -188,7 +186,7 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
     cells.forEach((lines, k) => {
       const col = COLS[k];
       const w = col.w - 4;
-      const oneLine = k === 3 || k === 5 || k === 6 || k === 7;
+      const oneLine = k === 2 || k >= 4;
       lines.forEach((line, n) => put(line, x + 2, y + n * 14, { w, align: col.align, size: oneLine && line ? fit(line, w) : SIZE }));
       x += col.w;
     });
