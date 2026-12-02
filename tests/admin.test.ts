@@ -128,8 +128,7 @@ test("ในกลุ่มแอดมิน ข้อความอื่น�
   await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
   assert.deepEqual(await t.say("สวัสดีค่ะ"), { handled: true, messages: [] });
   assert.deepEqual(await t.say("น้องแอดมิน ราคาท่อ"), { handled: true, messages: [] });
-  assert.deepEqual(await t.say("สวัสดีค่ะ
-ราคา วันนี้ขึ้นไหม"), { handled: true, messages: [] });
+  assert.deepEqual(await t.say("สวัสดีค่ะ\nราคา วันนี้ขึ้นไหม"), { handled: true, messages: [] });
   assert.deepEqual(await t.say("ดู #1", OTHER), { handled: false, messages: [] });
   assert.match((await t.say("ส่วนลด #1 abc")).messages[0], /ตัวอย่าง: ส่วนลด #1 1-2=23% 3=43%/);
   assert.match((await t.say("ส่วนลด #1 5=10%")).messages[0], /ตัวอย่าง/); // only 3 lines

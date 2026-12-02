@@ -311,7 +311,7 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   const split = splitCommands(t);
   if (!split) return silent;
   // Chat that merely mentions a command word stays silent; with a real "#n" / BQ number it is an error.
-  if (split.prefix && !split.commands.some((c) => /#s*d|BQs*d/i.test(c))) return silent;
+  if (split.prefix && !split.commands.some((c) => /#\s*\d|BQ\s*\d/i.test(c))) return silent;
   if (split.prefix) return fail(`ผิดที่คำสั่ง "${split.prefix}" ค่ะ ไม่รู้จักคำสั่งนี้ ${NOTHING_DONE}`);
   if (split.commands.length > 1) return runBatch(split.commands, deps, now);
   return runCommand(t, deps, now);
