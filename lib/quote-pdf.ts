@@ -105,7 +105,7 @@ export async function renderQuotePdf(q: ApprovedQuote): Promise<{ pdf: Buffer; p
     y += LINE;
   }
   y += 8;
-  put("ใบเสนอราคา / QUOTATION", M, y, { font: "B", size: 16, w: RIGHT - M, align: "center" });
+  put("ใบเสนอราคา", M, y, { font: "B", size: 16, w: RIGHT - M, align: "center" });
   y += 32;
 
   const infoX = 342;
