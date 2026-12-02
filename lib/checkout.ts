@@ -128,14 +128,18 @@ export function formatCustomer(d: CustomerDraft): string {
   return [`ชื่อบริษัท: ${company || "-"}`, `ที่อยู่: ${clean(d.address) || "-"}`, `เบอร์โทร: ${clean(d.phone) || "-"}`].join("\n");
 }
 
-const PHONE_RE = /(?:\+66[\s-]?|0)\d(?:[\s-]?\d){7,8}(?!\d)/;
-const COMPANY_HINT_RE = /บริษัท|บจก|หจก|ห้างหุ้นส่วน|ร้าน|co\.|ltd|limited|company|corporation/i;
+export const PHONE_RE = /(?:\+66[\s-]?|0)\d(?:[\s-]?\d){7,8}(?!\d)/;
+export const COMPANY_HINT_RE = /บริษัท|บจก|หจก|ห้างหุ้นส่วน|ร้าน|co\.|ltd|limited|company|corporation/i;
 const ADDRESS_HINT_RE = /\d{5}|ถนน|ถ\.|ซอย|ซ\.|แขวง|เขต|ตำบล|ต\.|อำเภอ|อ\.|จังหวัด|จ\.|หมู่|เลขที่|กรุงเทพ/;
 const QUESTION_RE = /ไหม|มั้ย|กี่|อะไร|เท่าไหร่|เท่าไร|ยังไง|อย่างไร|หรือเปล่า|รึเปล่า|[?？]/;
 const LABEL_RE =/^(?:ชื่อบริษัท|ชื่อ|บริษัท(?=\s*[:：])|ที่อยู่|เบอร์โทร(?:ศัพท์)?|เบอร์|โทร(?:ศัพท์)?|สาขา(?=\s*[:：]))\s*[:：]?\s*/;
 
+/** A loose line is an address only with a postcode or 2+ address words ("ส่งต่างจังหวัดได้ไหม" is not). */
+export const looksLikeAddress = (l: string) =>
+  /\d{5}/.test(l) || (l.match(new RegExp(ADDRESS_HINT_RE.source, "g")) ?? []).length >= 2;
+
 /** "บริษัท ก จำกัด (สำนักงานใหญ่)" -> { name: "บริษัท ก จำกัด", branch: "สำนักงานใหญ่" } */
-function splitBranch(text: string): { name: string; branch?: string } {
+export function splitBranch(text: string): { name: string; branch?: string } {
   const hq = /\(?\s*(?:สำนักงานใหญ่|สนญ\.?|head\s*office)\s*\)?/i;
   if (hq.test(text)) return { name: clean(text.replace(hq, " ")), branch: "สำนักงานใหญ่" };
   const br = /\(?\s*สาขา(?:ที่)?\s*([^\s,)]+(?:\s*[^\s,)]+)?)\s*\)?/;
@@ -169,9 +173,6 @@ export function extractCustomerRules(text: string): CustomerDraft {
 
   const isPhoneOnly = (s: string) => PHONE_RE.test(s) && s.replace(PHONE_RE, "").replace(/[\s:：,-]/g, "").length <= 6;
   const companyText = numbered["1"] ?? loose.find((l) => COMPANY_HINT_RE.test(l) && !isPhoneOnly(l));
-  // A loose line is an address only with a postcode or 2+ address words ("ส่งต่างจังหวัดได้ไหม" is not).
-  const looksLikeAddress = (l: string) =>
-    /\d{5}/.test(l) || (l.match(new RegExp(ADDRESS_HINT_RE.source, "g")) ?? []).length >= 2;
   const addressText = numbered["2"] ?? loose.find((l) => l !== companyText && looksLikeAddress(l) && !isPhoneOnly(l));
 
   if (companyText) {

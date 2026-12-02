@@ -142,7 +142,7 @@ async function handleEvent(event: WebhookEvent): Promise<void> {
   const chat = await handleChat(userId, event.message.text);
   await replyMessages(
     event.replyToken,
-    chat.messages.map((text): messagingApi.Message => ({ type: "text", text })),
+    chat.messages.map((m): messagingApi.Message => (typeof m === "string" ? { type: "text", text: m } : m)),
   );
   await chat.save();
 }

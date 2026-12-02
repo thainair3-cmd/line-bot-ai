@@ -92,12 +92,12 @@ export function calcDraft(items: QuoteItem[]) {
   return q; // satang
 }
 
-function withTotals(req: QuoteRequest): QuoteRequest {
+export function withTotals(req: QuoteRequest): QuoteRequest {
   const q = calcDraft(req.items);
   return { ...req, subtotal: q.subtotal / 100, vat: q.vat / 100, total: q.total / 100 };
 }
 
-function formatItems(items: QuoteItem[]): string[] {
+export function formatItems(items: QuoteItem[]): string[] {
   const q = calcDraft(items);
   return items.map((i, k) => {
     const unit = i.unit ? ` ${i.unit}` : "";
@@ -107,12 +107,12 @@ function formatItems(items: QuoteItem[]): string[] {
   });
 }
 
-function formatTotals(items: QuoteItem[]): string[] {
+export function formatTotals(items: QuoteItem[]): string[] {
   const q = calcDraft(items);
   return [`รวมเป็นเงิน ${formatSatang(q.subtotal)} บาท`, `VAT 7% ${formatSatang(q.vat)} บาท`, `รวมทั้งสิ้น ${formatSatang(q.total)} บาท`];
 }
 
-const companyLine = (c: QuoteRequest["customer"]) => `${c.companyName}${c.branch ? ` (${c.branch})` : ""}`;
+export const companyLine = (c: QuoteRequest["customer"]) => `${c.companyName}${c.branch ? ` (${c.branch})` : ""}`;
 
 /** Full draft for the admin group (customer details may be shown there). */
 export function formatDraft(req: QuoteRequest): string {
@@ -134,8 +134,8 @@ export function formatDraft(req: QuoteRequest): string {
   ].join("\n");
 }
 
-/** Flex card for the customer: quote number, grand total, button to the PDF. */
-export function customerQuoteCard(q: ApprovedQuote, url: string): messagingApi.FlexMessage {
+/** Flex card: quote number, grand total, button to the PDF (and the customer's name for staff). */
+export function customerQuoteCard(q: ApprovedQuote, url: string, showCustomer = false): messagingApi.FlexMessage {
   const total = `${formatBaht(q.total)} บาท`;
   return {
     type: "flex",
@@ -148,6 +148,7 @@ export function customerQuoteCard(q: ApprovedQuote, url: string): messagingApi.F
         spacing: "md",
         contents: [
           { type: "text", text: "ใบเสนอราคา", weight: "bold", size: "lg" },
+          ...(showCustomer ? [{ type: "text" as const, text: companyLine(q.customer), size: "sm", wrap: true }] : []),
           {
             type: "box",
             layout: "horizontal",
@@ -188,6 +189,39 @@ function bangkokDate(now: Date): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Bangkok" }).format(now); // YYYY-MM-DD
 }
 
+/** Takes the next BQ number and stores the approved quote (admin group and staff mode). */
+export async function issueQuote(
+  req: Omit<QuoteRequest, "status" | "createdAt"> & { issuer: IssuerKey; shortId: number },
+  store: Pick<AdminStore, "nextQuoteSeq" | "saveApproved">,
+  now: Date,
+): Promise<ApprovedQuote> {
+  const yymm = quoteYYMM(now);
+  const quoteNo = formatQuoteNo(yymm, await store.nextQuoteSeq(yymm));
+  const q = calcDraft(req.items);
+  const company = ISSUERS[req.issuer];
+  const approved: ApprovedQuote = {
+    quoteNo,
+    requestId: req.requestId,
+    shortId: req.shortId,
+    userId: req.userId,
+    issuer: req.issuer,
+    issuerLabel: company.label,
+    issuerCompany: { name: company.name, address: company.address, phone: company.phone },
+    customer: req.customer,
+    items: req.items.map((i, k) => ({ ...i, discountPercent: i.discountPercent ?? 0, lineTotal: q.lineTotals[k] / 100 })),
+    subtotal: q.subtotal / 100,
+    vat: q.vat / 100,
+    total: q.total / 100,
+    reference: req.reference ?? "",
+    quoteDate: bangkokDate(now),
+    validityDays: QUOTE_TERMS.validityDays,
+    payment: QUOTE_TERMS.payment,
+    approvedAt: now.toISOString(),
+  };
+  await store.saveApproved(approved);
+  return approved;
+}
+
 // ---- Commands ----
 
 export const HELP = [
@@ -208,17 +242,17 @@ export const HELP = [
 const SETUP_RE = /^ตั้งเป็นกลุ่มแอดมิน\s*(\S+)\s*$/;
 const COMMAND_RE = /^(รายการรอ|ดู|ส่วนลด|ราคา|บริษัท|อ้างอิง|อนุมัติ|ยกเลิก)\s*([\s\S]*)$/;
 const PDF_COMMAND_RE = /^(pdf(?=\s|#|BQ|$)|ส่งลูกค้า)\s*([\s\S]*)$/i;
-const QUOTE_NO_RE = /^#?\s*BQ\s*(\d{4})\s*-\s*(\d{4,})$/i;
+export const QUOTE_NO_RE = /^#?\s*BQ\s*(\d{4})\s*-\s*(\d{4,})$/i;
 const ID_RE = /^#?\s*(\d+)\s*([\s\S]*)$/;
 
-function codeMatches(given: string, expected: string): boolean {
+export function codeMatches(given: string, expected: string): boolean {
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /** "1-2=23% 3=43%" -> [{from:1,to:2,value:23},{from:3,to:3,value:43}]; "ทั้งหมด=20%" -> all lines. */
-function parseLineValues(spec: string, lineCount: number, kind: "percent" | "price"): { line: number; value: number }[] | null {
+export function parseLineValues(spec: string, lineCount: number, kind: "percent" | "price"): { line: number; value: number }[] | null {
   const s = spec.replace(/,(?=\d{3}(?!\d))/g, ""); // 1,200 -> 1200
   const re = /(ทั้งหมด|\d+(?:\s*-\s*\d+)?)\s*=\s*(\d+(?:\.\d+)?)\s*(%?)/g;
   const out: { line: number; value: number }[] = [];
@@ -431,7 +465,7 @@ async function runBatch(commands: string[], deps: AdminDeps, now: Date): Promise
   return { handled: true, messages: chunkText([...views, ...drafts.values(), ...results].join("\n\n")) };
 }
 
-const POLITE_RE = /^(?:นะ)?(?:คะ|ค่ะ|ครับ|จ้า)?$/;
+export const POLITE_RE = /^(?:นะ)?(?:คะ|ค่ะ|ครับ|จ้า)?$/;
 
 /** Checks "อนุมัติ #n" / "ยกเลิก #n" without doing it. */
 async function checkFinal(command: string, deps: AdminDeps): Promise<{ shortId: number; error?: undefined } | { error: string }> {
@@ -532,33 +566,8 @@ async function runCommand(t: string, deps: AdminDeps, now: Date): Promise<AdminR
       if (!req.issuer) {
         return fail(noIssuerText(shortId));
       }
-      const yymm = quoteYYMM(now);
-      const quoteNo = formatQuoteNo(yymm, await deps.store.nextQuoteSeq(yymm));
-      const q = calcDraft(req.items);
-      const approved: ApprovedQuote = {
-        quoteNo,
-        requestId: req.requestId,
-        shortId,
-        userId: req.userId,
-        issuer: req.issuer,
-        issuerLabel: ISSUERS[req.issuer].label,
-        issuerCompany: {
-          name: ISSUERS[req.issuer].name,
-          address: ISSUERS[req.issuer].address,
-          phone: ISSUERS[req.issuer].phone,
-        },
-        customer: req.customer,
-        items: req.items.map((i, k) => ({ ...i, discountPercent: i.discountPercent ?? 0, lineTotal: q.lineTotals[k] / 100 })),
-        subtotal: q.subtotal / 100,
-        vat: q.vat / 100,
-        total: q.total / 100,
-        reference: req.reference ?? "",
-        quoteDate: bangkokDate(now),
-        validityDays: QUOTE_TERMS.validityDays,
-        payment: QUOTE_TERMS.payment,
-        approvedAt: now.toISOString(),
-      };
-      await deps.store.saveApproved(approved);
+      const approved = await issueQuote({ ...req, issuer: req.issuer, shortId }, deps.store, now);
+      const { quoteNo } = approved;
       req = { ...req, status: "approved", quoteNo, approvedAt: approved.approvedAt };
       await deps.store.saveRequest(req);
       await deps.store.removePending(req.requestId);

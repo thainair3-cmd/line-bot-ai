@@ -33,7 +33,9 @@ export async function redisOp<T>(op: string, fn: (r: Redis) => Promise<T>): Prom
   try {
     return await fn(redis);
   } catch (err) {
-    console.error("MEMORY_ERROR", { op, message: err instanceof Error ? err.message : String(err) });
+    // Upstash appends ", command was: [...]" with the key (userId) and value: cut it off.
+    const message = (err instanceof Error ? err.message : String(err)).split(/,?\s*command was/i)[0].slice(0, 200);
+    console.error("MEMORY_ERROR", { op, message });
     return null;
   }
 }

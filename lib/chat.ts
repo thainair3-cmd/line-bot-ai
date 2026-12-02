@@ -13,9 +13,13 @@ import {
   saveCart,
   saveCheckout,
   saveCustomer,
+  type HistoryEntry,
 } from "./memory";
+import type { Product } from "./match";
 import { adminDeps, queueQuoteRequest } from "./admin-redis";
-import { sendDraftToAdminGroup } from "./admin";
+import { sendDraftToAdminGroup, type PushMessage } from "./admin";
+import { isStaff, staffDeps } from "./staff-redis";
+import { STAFF_REPLY, addStaffItems, handleStaffRegistration, handleStaffText, showStaffDraft } from "./staff";
 import {
   continueCheckout,
   extractCustomerRules,
@@ -67,7 +71,7 @@ function cartReply(r: CartResult, alwaysShowSummary: boolean): string[] {
 const QUOTE_SAVE_FAILED =
   'ขออภัยค่ะ ระบบบันทึกคำขอขัดข้องชั่วคราว รบกวนพิมพ์ "ยืนยัน" อีกครั้งนะคะ 🙏';
 
-type ChatResult = { messages: string[]; save: () => Promise<void> };
+type ChatResult = { messages: PushMessage[]; save: () => Promise<void> };
 
 /**
  * Quote checkout (stage 2). Returns null when the message is not part of it, so the normal
@@ -133,6 +137,47 @@ async function handleCheckout(
 }
 
 /**
+ * Staff mode: drafts and commands first; anything else is a general question answered as usual,
+ * without touching the draft. Staff never use the customer cart or send requests to the admin group.
+ */
+async function handleStaffChat(
+  userId: string,
+  text: string,
+  faq: string | null,
+  history: HistoryEntry[],
+  productsPromise: Promise<Product[] | null>,
+  budget: () => number,
+): Promise<ChatResult> {
+  const noSave = async () => {};
+  const deps = staffDeps(budget);
+  const handled = await handleStaffText(userId, text, deps);
+  if (handled) return { messages: handled, save: noSave };
+
+  let action = await askGeminiChat(faq ?? "(ไม่มีข้อมูล)", formatHistory(history), "", text, budget());
+  if (!action || (action.action === "answer" && action.reply === DEFAULT_REPLY)) {
+    const products = await productsPromise;
+    action = (products && ruleBasedAction(text, products)) || action;
+  }
+  if (action?.action === "add") {
+    return { messages: (await addStaffItems(userId, text, action.items, deps)) ?? [STAFF_REPLY.noDraft], save: noSave };
+  }
+  if (action?.action === "view") return { messages: (await showStaffDraft(userId, deps)) ?? [STAFF_REPLY.noDraft], save: noSave };
+  if (action && (action.action === "set" || action.action === "remove" || action.action === "clear")) {
+    return { messages: [STAFF_REPLY.useCommands], save: noSave };
+  }
+  let reply: string = DEFAULT_REPLY;
+  if (action?.action === "answer") reply = action.reply;
+  else if (action?.action === "price") {
+    const products = await productsPromise;
+    reply = products ? formatPriceReply(action.items, products).slice(0, LINE_TEXT_MAX_LENGTH) : PRODUCTS_UNAVAILABLE;
+  }
+  return {
+    messages: [reply],
+    save: () => appendHistory(userId, [{ role: "user", text }, { role: "bot", text: reply }]),
+  };
+}
+
+/**
  * Handles one 1:1 text message and returns the reply messages (1–2 texts).
  * Redis failures are logged as MEMORY_ERROR and the bot continues without memory/cart.
  */
@@ -141,13 +186,18 @@ export async function handleChat(userId: string, text: string): Promise<ChatResu
   const geminiBudget = () => CHAT_GEMINI_DEADLINE_MS - (Date.now() - startedAt);
   // Start the product fetch now so it runs alongside Gemini; it is only awaited for orders.
   const productsPromise = getProducts();
-  const [faq, history, storedCart, checkoutState, customer] = await Promise.all([
+  const registration = await handleStaffRegistration(userId, text, staffDeps(geminiBudget));
+  if (registration) return { messages: registration, save: async () => {} }; // the code is never stored in history
+
+  const [staff, faq, history, storedCart, checkoutState, customer] = await Promise.all([
+    isStaff(userId),
     getFaq(),
     loadHistory(userId),
     loadCart(userId),
     loadCheckout(userId),
     loadCustomer(userId),
   ]);
+  if (staff) return handleStaffChat(userId, text, faq, history, productsPromise, geminiBudget);
   const cart = storedCart ?? emptyCart();
 
   const checkout = await handleCheckout(userId, text, cart, checkoutState, customer, geminiBudget);

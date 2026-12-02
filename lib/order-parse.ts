@@ -4,17 +4,17 @@
 import { matchProducts, type Product } from "./match.ts";
 import type { OrderItem } from "./cart-ops.ts";
 
-const UNITS = "เส้น|ม้วน|ตัว|แผ่น|อัน|ชิ้น";
+export const UNITS = "เส้น|ม้วน|ตัว|แผ่น|อัน|ชิ้น";
 // A quantity followed by a unit: "10 เส้น", "1,000 เส้น", "2.5 ม้วน". Not the "2" of "1/2 เส้น".
-const QTY_UNIT_RE = new RegExp(String.raw`(?<![\d/.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(?:${UNITS})`, "g");
+export const QTY_UNIT_RE = new RegExp(String.raw`(?<![\d/.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(?:${UNITS})`, "g");
 // Item separators: กับ, และ, new line, comma (but not the thousands comma in "1,000").
-const SEPARATOR_RE = /\s*(?:กับ|และ|\n|,(?!\d{3}(?!\d)))\s*/;
+export const SEPARATOR_RE = /\s*(?:กับ|และ|\n|,(?!\d{3}(?!\d)))\s*/;
 // Request words and polite particles that are not part of the product description.
 const FILLER_RE =
   /ขอใบเสนอราคา|ใบเสนอราคา|ขอราคา|ราคาเท่าไหร่|ราคาเท่าไร|ราคา|เท่าไหร่|เท่าไร|ต้องการ|ขอ|สั่งซื้อ|สั่ง|เอา|ซื้อ|หน่อย|ด้วย|ครับ|ค่ะ|คะ|นะ|จ้า|บาท|ทั้งหมด|ได้ไหม|ไหม|มั้ย/g;
 const PRICE_QUESTION_RE = /ราคา|เท่าไหร่|เท่าไร/;
 
-function cleanQuery(s: string): string {
+export function cleanQuery(s: string): string {
   return s.replace(FILLER_RE, " ").replace(/\s+/g, " ").trim();
 }
 
