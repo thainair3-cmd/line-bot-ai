@@ -4,6 +4,7 @@
 // Imports use .ts extensions so `node --test` can load this file without a bundler.
 import { timingSafeEqual } from "node:crypto";
 import { calcQuote, formatBaht, formatQuantity, formatSatang } from "./pricing.ts";
+import type { messagingApi } from "@line/bot-sdk";
 import type { QuoteItem, QuoteRequest } from "./checkout.ts";
 import { COMPANIES as ISSUERS, QUOTE_DEFAULTS as QUOTE_TERMS, parseIssuer, type IssuerKey } from "./companies.ts";
 
@@ -45,12 +46,19 @@ export interface AdminStore {
   /** Atomic counter (Redis INCR) for the BQ sequence of a yymm prefix. */
   nextQuoteSeq(yymm: string): Promise<number>;
   saveApproved(q: ApprovedQuote): Promise<void>;
+  getApproved(quoteNo: string): Promise<ApprovedQuote | null>;
 }
+
+export type PushMessage = string | messagingApi.FlexMessage;
 
 export type AdminDeps = {
   store: AdminStore;
-  /** LINE push (to a group or a user). Must not throw. */
-  push: (to: string, messages: string[]) => Promise<void>;
+  /** LINE push (to a group or a user). Must not throw; false = not delivered. */
+  push: (to: string, messages: PushMessage[]) => Promise<boolean>;
+  /** Creates (or recreates) the PDF and returns its link; null = failed. Must not throw. */
+  createPdf: (q: ApprovedQuote) => Promise<string | null>;
+  /** Link to the existing PDF (created if missing); null = failed. Must not throw. */
+  getPdfLink: (q: ApprovedQuote) => Promise<string | null>;
   setupCode: string | undefined; // env ADMIN_SETUP_CODE
   now?: () => Date;
 };
@@ -126,18 +134,43 @@ export function formatDraft(req: QuoteRequest): string {
   ].join("\n");
 }
 
-/** Message to the customer after approval (stage 4 will add the PDF link). */
-export function formatCustomerApproval(q: ApprovedQuote): string {
-  return [
-    `ใบเสนอราคาเลขที่ ${q.quoteNo} ค่ะ`,
-    "",
-    ...formatItems(q.items),
-    "",
-    ...formatTotals(q.items),
-    "",
-    "ไฟล์ใบเสนอราคาจะส่งตามมาค่ะ",
-  ].join("\n");
+/** Flex card for the customer: quote number, grand total, button to the PDF. */
+export function customerQuoteCard(q: ApprovedQuote, url: string): messagingApi.FlexMessage {
+  const total = `${formatBaht(q.total)} บาท`;
+  return {
+    type: "flex",
+    altText: `ใบเสนอราคา ${q.quoteNo} ยอดรวมทั้งสิ้น ${total}`,
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        contents: [
+          { type: "text", text: "ใบเสนอราคา", weight: "bold", size: "lg" },
+          {
+            type: "box",
+            layout: "horizontal",
+            contents: [
+              { type: "text", text: "เลขที่", size: "sm", color: "#888888", flex: 2 },
+              { type: "text", text: q.quoteNo, size: "sm", align: "end", flex: 3 },
+            ],
+          },
+          { type: "separator" },
+          { type: "text", text: "ยอดรวมทั้งสิ้น", size: "sm", color: "#888888" },
+          { type: "text", text: total, weight: "bold", size: "xl", adjustMode: "shrink-to-fit" },
+        ],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [{ type: "button", style: "primary", action: { type: "uri", label: "เปิดใบเสนอราคา", uri: url } }],
+      },
+    },
+  };
 }
+
+const pdfFailed = (quoteNo: string) => `สร้าง PDF ไม่สำเร็จค่ะ พิมพ์ "pdf ${quoteNo}" เพื่อสร้างใหม่`;
 
 // ---- BQ number ----
 
@@ -167,10 +200,14 @@ export const HELP = [
   "อ้างอิง #12 ข้อความ",
   "อนุมัติ #12",
   "ยกเลิก #12",
+  "pdf BQ6911-0001  (สร้าง PDF ใหม่)",
+  "ส่งลูกค้า BQ6911-0001  (ส่งใบเสนอราคาให้ลูกค้าอีกครั้ง)",
 ].join("\n");
 
 const SETUP_RE = /^ตั้งเป็นกลุ่มแอดมิน\s*(\S+)\s*$/;
 const COMMAND_RE = /^(รายการรอ|ดู|ส่วนลด|ราคา|บริษัท|อ้างอิง|อนุมัติ|ยกเลิก)\s*([\s\S]*)$/;
+const PDF_COMMAND_RE = /^(pdf(?=\s|#|BQ|$)|ส่งลูกค้า)\s*([\s\S]*)$/i;
+const QUOTE_NO_RE = /^#?\s*BQ\s*(\d{4})\s*-\s*(\d{4,})$/i;
 const ID_RE = /^#?\s*(\d+)\s*([\s\S]*)$/;
 
 function codeMatches(given: string, expected: string): boolean {
@@ -223,6 +260,25 @@ export async function sendDraftToAdminGroup(req: QuoteRequest, deps: AdminDeps):
   return true;
 }
 
+/** "pdf BQ6911-0001" (recreate the PDF) and "ส่งลูกค้า BQ6911-0001" (send the card again). */
+async function handlePdfCommand(name: string, arg: string, deps: AdminDeps): Promise<AdminResult> {
+  const say = (text: string): AdminResult => ({ handled: true, messages: [text] });
+  const m = QUOTE_NO_RE.exec(arg.trim());
+  if (!m) return say(`รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: ${name} BQ6911-0001`);
+  const quoteNo = `BQ${m[1]}-${m[2]}`;
+  const q = await deps.store.getApproved(quoteNo);
+  if (!q) return say(`ไม่พบใบเสนอราคา ${quoteNo} ค่ะ`);
+
+  if (name === "pdf") {
+    const url = await deps.createPdf(q);
+    return say(url ? `สร้าง PDF ${quoteNo} แล้วค่ะ\n${url}` : pdfFailed(quoteNo));
+  }
+  const url = await deps.getPdfLink(q);
+  if (!url) return say(pdfFailed(quoteNo));
+  const sent = await deps.push(q.userId, [customerQuoteCard(q, url)]);
+  return say(sent ? `ส่งใบเสนอราคา ${quoteNo} ให้ลูกค้าแล้วค่ะ` : `ส่งใบเสนอราคา ${quoteNo} ให้ลูกค้าไม่สำเร็จค่ะ กรุณาลองใหม่อีกครั้ง`);
+}
+
 /**
  * A text message in a LINE group. Handles "ตั้งเป็นกลุ่มแอดมิน <code>" in any group and the
  * admin commands in the admin group. Wrong/missing code: silent.
@@ -248,6 +304,8 @@ export async function handleGroupText(text: string, groupId: string | undefined,
   if (!groupId || adminGroup !== groupId) return notMine;
 
   // Admin group: only commands get a reply; any other text is ignored.
+  const pdfCmd = PDF_COMMAND_RE.exec(t);
+  if (pdfCmd) return handlePdfCommand(pdfCmd[1].toLowerCase(), pdfCmd[2], deps);
   const cmd = COMMAND_RE.exec(t);
   if (!cmd) return silent;
   const [, name, rest] = cmd;
@@ -358,8 +416,18 @@ export async function handleGroupText(text: string, groupId: string | undefined,
       await deps.store.saveRequest(req);
       await deps.store.removePending(req.requestId);
       console.log("QUOTE_APPROVED", { quoteNo, itemCount: approved.items.length, total: approved.total });
-      await deps.push(req.userId, chunkText(formatCustomerApproval(approved)));
-      return { handled: true, messages: [`อนุมัติ ${quoteNo} แล้วค่ะ`] };
+
+      // The quote stays approved even if the PDF or the push fails.
+      const url = await deps.createPdf(approved);
+      if (!url) {
+        return {
+          handled: true,
+          messages: [`อนุมัติ ${quoteNo} แล้วค่ะ\nแต่${pdfFailed(quoteNo)} แล้วพิมพ์ "ส่งลูกค้า ${quoteNo}" เพื่อส่งให้ลูกค้านะคะ`],
+        };
+      }
+      const sent = await deps.push(req.userId, [customerQuoteCard(approved, url)]);
+      const note = sent ? "" : `\nส่งให้ลูกค้าไม่สำเร็จค่ะ พิมพ์ "ส่งลูกค้า ${quoteNo}" เพื่อส่งอีกครั้ง`;
+      return { handled: true, messages: [`อนุมัติ ${quoteNo} แล้วค่ะ\n${url}${note}`] };
     }
   }
   return { handled: true, messages: [HELP] };

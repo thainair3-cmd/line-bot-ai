@@ -2,7 +2,8 @@
 import { HTTPFetchError, messagingApi } from "@line/bot-sdk";
 import type { Redis } from "@upstash/redis";
 import { redisOp } from "./redis";
-import type { AdminDeps, AdminStore, ApprovedQuote } from "./admin";
+import { createQuotePdf, getQuoteLink } from "./quote-store";
+import type { AdminDeps, AdminStore, ApprovedQuote, PushMessage } from "./admin";
 import type { QuoteRequest } from "./checkout";
 
 // Keys (no expiry: quotes are business records).
@@ -63,6 +64,9 @@ export const redisAdminStore: AdminStore = {
   async saveApproved(q: ApprovedQuote) {
     await must("saveApproved", (r) => r.set(approvedKey(q.quoteNo), q));
   },
+  async getApproved(quoteNo) {
+    return must("getApproved", (r) => r.get<ApprovedQuote>(approvedKey(quoteNo)));
+  },
 };
 
 /**
@@ -97,19 +101,21 @@ function lineClient(): messagingApi.MessagingApiClient {
   return client;
 }
 
-/** Push text messages to a group or user. Logs LINE_PUSH_ERROR (status only, never the id). */
-export async function linePush(to: string, messages: string[]): Promise<void> {
-  if (messages.length === 0) return;
+/** Push messages to a group or user; returns whether LINE accepted them. Logs LINE_PUSH_ERROR (status only, never the id). */
+export async function linePush(to: string, messages: PushMessage[]): Promise<boolean> {
+  if (messages.length === 0) return true;
   try {
-    await lineClient().pushMessage({ to, messages: messages.slice(0, 5).map((text) => ({ type: "text", text })) });
+    await lineClient().pushMessage({ to, messages: messages.slice(0, 5).map((m) => (typeof m === "string" ? { type: "text", text: m } : m)) });
+    return true;
   } catch (err) {
     console.error("LINE_PUSH_ERROR", {
       status: err instanceof HTTPFetchError ? err.status : null,
       message: err instanceof Error ? err.message : String(err),
     });
+    return false;
   }
 }
 
 export function adminDeps(): AdminDeps {
-  return { store: redisAdminStore, push: linePush, setupCode: process.env.ADMIN_SETUP_CODE };
+  return { store: redisAdminStore, push: linePush, createPdf: createQuotePdf, getPdfLink: getQuoteLink, setupCode: process.env.ADMIN_SETUP_CODE };
 }

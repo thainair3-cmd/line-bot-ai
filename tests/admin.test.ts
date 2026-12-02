@@ -7,6 +7,7 @@ import {
   type AdminDeps,
   type AdminStore,
   type ApprovedQuote,
+  type PushMessage,
 } from "../lib/admin.ts";
 import type { QuoteRequest } from "../lib/checkout.ts";
 
@@ -63,22 +64,30 @@ function memoryStore(initial: QuoteRequest[] = []) {
       return seqs.get(yymm)!;
     },
     saveApproved: async (q) => void approved.push(q),
+    getApproved: async (no) => approved.find((q) => q.quoteNo === no) ?? null,
   };
   return { store, requests, pending, approved, group: () => group };
 }
 
-function setup(initial: QuoteRequest[] = [], opts: { setupCode?: string } = { setupCode: CODE }) {
+function setup(initial: QuoteRequest[] = [], opts: { setupCode?: string; pdfFails?: boolean; pushFails?: boolean } = { setupCode: CODE }) {
   const { setupCode } = opts;
   const mem = memoryStore(initial);
-  const pushes: { to: string; messages: string[] }[] = [];
+  const pushes: { to: string; messages: PushMessage[] }[] = [];
+  let links = 0;
+  const link = async () => (opts.pdfFails ? null : `https://bot.test/api/quote/t${++links}`);
   const deps: AdminDeps = {
     store: mem.store,
-    push: async (to, messages) => void pushes.push({ to, messages }),
+    push: async (to, messages) => {
+      pushes.push({ to, messages });
+      return !(opts.pushFails && to.startsWith("U"));
+    },
+    createPdf: link,
+    getPdfLink: link,
     setupCode,
     now: () => NOW,
   };
   const say = (text: string, groupId = ADMIN) => handleGroupText(text, groupId, deps);
-  return { mem, pushes, deps, say };
+  return { mem, pushes, deps, say, opts };
 }
 
 const customerPushes = (pushes: { to: string }[]) => pushes.filter((p) => p.to.startsWith("U"));
@@ -106,7 +115,7 @@ test("ตั้งกลุ่ม: รหัสผิด / ไม่มี env -
   // 11,300 + 12,900 + 12,000 = 36,200 ; VAT 2,534 ; 38,734
   assert.match(first, /รวมเป็นเงิน 36,200\.00 บาท\nVAT 7% 2,534\.00 บาท\nรวมทั้งสิ้น 38,734\.00 บาท/);
   assert.match(first, /คำสั่ง: ส่วนลด #1/);
-  assert.match(t.pushes[1].messages[0], /#2/);
+  assert.match(String(t.pushes[1].messages[0]), /#2/);
 
   // Setting it again from another group replaces the old one.
   await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`, OTHER);
@@ -184,7 +193,7 @@ test("อนุมัติครบ -> BQ6911-0001 แจ้งลูกค้�
   await t.say("ส่วนลด #1 ทั้งหมด=10%");
   assert.match((await t.say("บริษัท #1 วู่จิน")).messages.join("\n"), /บริษัทผู้ออกใบ: วู่จิน/);
   await t.say("อ้างอิง #1 PO-7788");
-  assert.deepEqual((await t.say("อนุมัติ #1")).messages, ["อนุมัติ BQ6911-0001 แล้วค่ะ"]);
+  assert.deepEqual((await t.say("อนุมัติ #1")).messages, ["อนุมัติ BQ6911-0001 แล้วค่ะ\nhttps://bot.test/api/quote/t1"]);
 
   const q = t.mem.approved[0];
   assert.equal(q.quoteNo, "BQ6911-0001");
@@ -208,16 +217,17 @@ test("อนุมัติครบ -> BQ6911-0001 แจ้งลูกค้�
   assert.equal(t.mem.requests.get("QR-20261128-REQ1")!.status, "approved");
   assert.deepEqual(t.mem.pending, ["QR-20261128-REQ2"]);
 
-  const msg = t.pushes.find((p) => p.to === "Ucustomer1")!.messages.join("\n");
-  assert.match(msg, /^ใบเสนอราคาเลขที่ BQ6911-0001 ค่ะ/);
-  assert.match(msg, /ลด 10% = 10,170\.00/);
-  assert.match(msg, /รวมทั้งสิ้น 34,860\.60 บาท/);
-  assert.match(msg, /ไฟล์ใบเสนอราคาจะส่งตามมาค่ะ$/);
+  const [card] = t.pushes.find((p) => p.to === "Ucustomer1")!.messages;
+  assert.ok(typeof card !== "string" && card.type === "flex");
+  const json = JSON.stringify(card);
+  assert.match(json, /BQ6911-0001/);
+  assert.match(json, /34,860\.60 บาท/);
+  assert.match(json, /"label":"เปิดใบเสนอราคา","uri":"https:\/\/bot\.test\/api\/quote\/t1"/);
 
   assert.match((await t.say("อนุมัติ #1")).messages[0], /อนุมัติแล้ว \(BQ6911-0001\)/);
 
   await t.say("บริษัท #2 เครื่องเย็น");
-  assert.deepEqual((await t.say("อนุมัติ #2")).messages, ["อนุมัติ BQ6911-0002 แล้วค่ะ"]);
+  assert.deepEqual((await t.say("อนุมัติ #2")).messages, ["อนุมัติ BQ6911-0002 แล้วค่ะ\nhttps://bot.test/api/quote/t2"]);
   assert.equal(t.mem.approved[1].issuer, "kreungyen");
 });
 
@@ -239,5 +249,28 @@ test("คำขอใหม่: ส่งร่างเข้ากลุ่ม
   await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
   assert.equal(await sendDraftToAdminGroup(req, t.deps), true);
   assert.equal(t.pushes.at(-1)!.to, ADMIN);
-  assert.match(t.pushes.at(-1)!.messages[0], /#1/);
+  assert.match(String(t.pushes.at(-1)!.messages[0]), /#1/);
+});
+
+test("PDF ไม่สำเร็จ -> ยังอนุมัติ แจ้งแอดมิน ไม่ส่งลูกค้า แล้วใช้ pdf / ส่งลูกค้า ได้", async () => {
+  const t = setup([makeRequest(1)], { setupCode: CODE, pdfFails: true });
+  await t.say(`ตั้งเป็นกลุ่มแอดมิน ${CODE}`);
+  await t.say("บริษัท #1 วู่จิน");
+  const r = (await t.say("อนุมัติ #1")).messages[0];
+  assert.match(r, /^อนุมัติ BQ6911-0001 แล้วค่ะ\n.*สร้าง PDF ไม่สำเร็จ.*pdf BQ6911-0001/);
+  assert.equal(t.mem.requests.get("QR-20261128-REQ1")!.status, "approved");
+  assert.equal(customerPushes(t.pushes).length, 0);
+  assert.match((await t.say("pdf BQ6911-0001")).messages[0], /ไม่สำเร็จ/);
+
+  t.opts.pdfFails = false;
+  assert.match((await t.say("PDF bq๖๙๑๑-๐๐๐๑")).messages[0], /^สร้าง PDF BQ6911-0001 แล้วค่ะ\nhttps:/);
+  assert.equal(customerPushes(t.pushes).length, 0);
+  assert.equal((await t.say("ส่งลูกค้าBQ6911-0001")).messages[0], "ส่งใบเสนอราคา BQ6911-0001 ให้ลูกค้าแล้วค่ะ");
+  assert.equal(customerPushes(t.pushes).length, 1);
+
+  t.opts.pushFails = true;
+  assert.match((await t.say("ส่งลูกค้า BQ6911-0001")).messages[0], /ให้ลูกค้าไม่สำเร็จ/);
+  assert.match((await t.say("pdf BQ6911-9999")).messages[0], /^ไม่พบใบเสนอราคา/);
+  assert.match((await t.say("pdf")).messages[0], /ตัวอย่าง: pdf BQ6911-0001/);
+  assert.deepEqual(await t.say("pdf BQ6911-0001", OTHER), { handled: false, messages: [] });
 });
