@@ -354,3 +354,31 @@ test("ลูกค้าใหม่ไม่มีเบอร์: พร้อ
   assert.match(await c.say("ไม่มีเบอร์"), /รบกวนแจ้งที่อยู่$/); // the address is still required
   assert.match(await c.say(addr), /โทร: -/);
 });
+
+test("เลือกบริษัทผู้ออกใบอัตโนมัติตามสมุดลูกค้า / พนักงานเลือกเองชนะเสมอ / จำบริษัทที่ใช้ล่าสุด", async () => {
+  const withIssuer = { ...DUSIT, issuer: "kreungyen" } as Customer;
+  const t = setup([withIssuer]);
+  assert.match(await t.say(`${THREE}\nดุสิต`), /บริษัทผู้ออกใบ: เครื่องเย็น \(ตามสมุดลูกค้า\)/);
+  await t.say("แก้ลูกค้า");
+  assert.match(await t.say("เบอร์ 02-999-8888"), /บริษัทผู้ออกใบ: เครื่องเย็น \(ตามสมุดลูกค้า\)/); // edit keeps it
+  assert.match(await t.say("อนุมัติ"), /เปิดใบเสนอราคา/);
+  assert.equal(t.approved[0].issuer, "kreungyen");
+  assert.equal(t.book[bookKey(DUSIT)].issuer, "kreungyen");
+
+  // Typed by staff, before or after the customer in the same message: staff wins and the book learns it.
+  for (const text of [`วู่จิน\n${THREE}\nดุสิต\nอนุมัติ`, `${THREE}\nดุสิต\nวู่จิน\nอนุมัติ`]) {
+    const s = setup([withIssuer]);
+    assert.match(await s.say(text), /เปิดใบเสนอราคา/, text);
+    assert.equal(s.approved[0].issuer, "wujin", text);
+    assert.equal(s.book[bookKey(DUSIT)].issuer, "wujin", text);
+    assert.match(await s.say(`${THREE}\nดุสิต`), /บริษัทผู้ออกใบ: วู่จิน \(ตามสมุดลูกค้า\)/, text);
+  }
+
+  // A customer without an issuer in the book: still asked; switching customers drops the book's issuer.
+  const n = setup([withIssuer, cust("บจก. เอสเคแอร์")]);
+  await n.say(`${THREE}\nดุสิต`);
+  assert.match(await n.say("ลูกค้า เอสเคแอร์"), /บริษัทผู้ออกใบ: ยังไม่เลือก/);
+  assert.match(await n.say("อนุมัติ"), /^ยังไม่ได้เลือกบริษัทผู้ออกใบ/);
+  assert.match(await n.say("เครื่องเย็น"), /เปิดใบเสนอราคา/);
+  assert.equal(n.book[bookKey(cust("บจก. เอสเคแอร์"))].issuer, "kreungyen");
+});

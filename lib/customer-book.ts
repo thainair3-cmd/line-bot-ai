@@ -1,7 +1,9 @@
 // Customer address book shared by all staff. Pure: storage lives in staff-redis.ts.
 import type { Customer } from "./checkout.ts";
+import type { IssuerKey } from "./companies.ts";
 
-export type BookEntry = Customer & { updatedAt: string };
+/** issuer: the company that last issued to this customer; picked automatically on a new draft. */
+export type BookEntry = Customer & { updatedAt: string; issuer?: IssuerKey };
 export type Book = Record<string, BookEntry>; // bookKey -> entry
 
 const COMPANY_WORDS_RE =

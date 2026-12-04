@@ -62,6 +62,8 @@ export type StaffDraft = {
   /** Items waiting for a choice between products and/or a quantity. */
   pending: PendingItem[];
   issuer?: IssuerKey;
+  /** The issuer came from the customer book (not typed by staff), so a customer change replaces it. */
+  issuerFromBook?: boolean;
   reference?: string;
   /** Several (or only similar) customers found in the book. */
   choose?: { name: string; info: CustomerDraft; keys: string[]; total: number };
@@ -143,7 +145,7 @@ export function formatStaffDraft(d: StaffDraft): string {
     ...(d.customer
       ? [`ลูกค้า: ${companyLine(d.customer)}`, `ที่อยู่: ${d.customer.address}`, `โทร: ${d.customer.phone || "-"}`]
       : ["ลูกค้า: ยังไม่ระบุ"]),
-    `บริษัทผู้ออกใบ: ${d.issuer ? COMPANIES[d.issuer].label : "ยังไม่เลือก"}`,
+    `บริษัทผู้ออกใบ: ${d.issuer ? COMPANIES[d.issuer].label + (d.issuerFromBook ? " (ตามสมุดลูกค้า)" : "") : "ยังไม่เลือก"}`,
     ...(d.reference ? [`อ้างอิง: ${d.reference}`] : []),
     "",
     ...(d.items.length > 0 ? [...formatItems(d.items), "", ...formatTotals(d.items)] : ["ยังไม่มีรายการสินค้า"]),
@@ -223,15 +225,17 @@ class Work {
     return this.book;
   }
 
-  async writeBook(customer: Customer, oldKey?: string): Promise<void> {
+  async writeBook(customer: Customer, oldKey?: string, issuer?: IssuerKey): Promise<void> {
     const book = await this.loadBook();
     const key = bookKey(customer);
+    const keptIssuer = issuer ?? book[oldKey ?? key]?.issuer;
     const entry: BookEntry = {
       companyName: customer.companyName,
       branch: customer.branch,
       address: customer.address,
       phone: customer.phone,
       updatedAt: this.now.toISOString(),
+      ...(keptIssuer ? { issuer: keptIssuer } : {}),
     };
     const moved = oldKey !== undefined && oldKey !== key;
     if (moved && book[key]) throw new CommandError("มีลูกค้าชื่อนี้ในสมุดรายชื่ออยู่แล้วค่ะ");
@@ -252,8 +256,18 @@ class Work {
 
 // ---- Customers ----
 
-function useCustomer(d: StaffDraft, c: Customer): void {
+/** A company typed by staff always wins; otherwise the issuer follows the customer's book entry. */
+function useCustomer(d: StaffDraft, c: Customer & { issuer?: IssuerKey }): void {
   d.customer = { companyName: c.companyName, branch: c.branch, address: c.address, phone: c.phone };
+  if (!d.issuer || d.issuerFromBook) {
+    if (c.issuer) {
+      d.issuer = c.issuer;
+      d.issuerFromBook = true;
+    } else {
+      delete d.issuer;
+      delete d.issuerFromBook;
+    }
+  }
   delete d.choose;
   delete d.newCustomer;
   delete d.editing;
@@ -311,7 +325,7 @@ async function editCustomer(w: Work, d: StaffDraft, update: CustomerDraft): Prom
   const oldKey = bookKey(d.customer);
   const next = mergeDraft(d.customer, update) as Customer;
   await w.writeBook(next, oldKey);
-  useCustomer(d, next);
+  useCustomer(d, (await w.loadBook())[bookKey(next)]); // the saved entry keeps its issuer
   w.notes.push("แก้ข้อมูลลูกค้าในสมุดรายชื่อแล้วค่ะ");
 }
 
@@ -462,7 +476,9 @@ async function runCommand(w: Work, c: StaffCommand): Promise<void> {
     case "บริษัท": {
       const issuer = parseIssuer(c.args);
       if (!issuer) throw bad("บริษัท วู่จิน หรือ บริษัท เครื่องเย็น");
-      w.need().issuer = issuer;
+      const d = w.need();
+      d.issuer = issuer;
+      delete d.issuerFromBook;
       return;
     }
     case "อ้างอิง":
@@ -499,6 +515,9 @@ async function runCommand(w: Work, c: StaffCommand): Promise<void> {
 async function approve(userId: string, w: Work): Promise<PushMessage[]> {
   const d = w.need();
   const issuer = checkApprove(d);
+  // Remember the issuer so this customer's next quote picks it automatically.
+  const entry = (await w.loadBook())[bookKey(d.customer!)];
+  if (entry && entry.issuer !== issuer) await w.writeBook(entry, undefined, issuer);
   await w.commit(userId); // keeps this message's edits if a later step fails
   if (!(await w.deps.store.claimDraft(userId))) return [STAFF_REPLY.noDraft];
   let q: ApprovedQuote;
