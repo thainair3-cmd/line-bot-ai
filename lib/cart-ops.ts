@@ -11,7 +11,7 @@ export type Pending = { query: string; quantity: number; mode: "add" | "set"; op
 export type Cart = { lines: CartLine[]; pending: Pending[] };
 
 /** One item read from the customer's message by Gemini. */
-export type OrderItem = { query: string; quantity?: number | null; line?: number | null };
+export type OrderItem = { query: string; quantity?: number | null; line?: number | null; unit?: string };
 
 export type CartResult = { cart: Cart; notes: string[]; changed: boolean };
 
@@ -57,7 +57,7 @@ function applyFromProducts(
   products: Product[],
   notes: string[],
 ): boolean {
-  const m = matchProducts(item.query, products);
+  const m = matchProducts(item.query, products, item.unit);
   if (m.kind === "one") return upsert(cart, m.product, quantity, mode, notes);
   if (m.kind === "many") {
     cart.pending.push({ query: item.query, quantity, mode, options: m.products.slice(0, MAX_OPTIONS_SHOWN) });

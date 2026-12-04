@@ -129,6 +129,14 @@ test("พนักงาน: ลงทะเบียน -> ร่าง -> ถ�
   assert.equal(await say("Ustaff", "ส่งต่างจังหวัดไหม"), "ส่งทั่วประเทศค่ะ");
   assert.ok(db.has("staff:draft:Ustaff"));
 
+  // Gemini hands over to staff: a staff member with an open draft is told the draft is still there.
+  const { DEFAULT_REPLY } = await import("../lib/constants.ts");
+  gemini = { action: "answer", reply: DEFAULT_REPLY };
+  const notUnderstood = await say("Ustaff", "อันนั้นแหละ");
+  assert.match(notUnderstood, /^ยังไม่เข้าใจข้อความนี้ค่ะ ร่างใบเสนอราคายังอยู่[\s\S]*📝 ร่างใบเสนอราคา/);
+  assert.ok(!notUnderstood.includes(DEFAULT_REPLY));
+  assert.ok(!JSON.stringify(db.get("chat:history:Ustaff") ?? []).includes("อันนั้นแหละ"));
+
   redisDown = "DEL"; // cannot claim the draft: nothing is approved
   assert.match(await say("Ustaff", "บริษัท วู่จิน อนุมัติ"), /ระบบขัดข้อง/);
   redisDown = "";

@@ -60,8 +60,9 @@ function normalizeText(text: string): string {
   // Whole part is a single digit, so "เบอร์22 3/8" is not read as 22 3/8.
   t = t.replace(/(?<![\d/.])([1-9])\s*[-.\s]\s*(\d+\/\d+)/g, "$1+$2");
   // Separate digits from letters ("l1/2" -> "l 1/2", "เบอร์18" -> "เบอร์ 18", "3/8x1/2" -> "3/8 x 1/2"),
-  // except a unit right after a number.
+  // except a unit right after a number; and Thai from latin ("ท่อk" -> "ท่อ k").
   t = t.replace(new RegExp(`(?<=[a-z${THAI}])(?=\\d)|(?<=\\d)(?=[a-z${THAI}])(?!(?:mm|cm|m|ft)(?![a-z]))`, "g"), " ");
+  t = t.replace(new RegExp(`(?<=[a-z])(?=[${THAI}])|(?<=[${THAI}])(?=[a-z])`, "g"), " ");
   return t;
 }
 
@@ -114,8 +115,26 @@ function isHard(tok: string): boolean {
 
 const compact = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[\s\-_./:]/g, "");
 
+/** straight = ท่อทองแดง K/L/M (6m), coil = ท่อม้วน, insulation = AEROFLEX, fitting = everything else. */
+type Family = "straight" | "coil" | "insulation" | "fitting";
+
+function familyOf(nameTokens: string[]): Family {
+  if (nameTokens.some((t) => /aeroflex|ฉนวน/.test(t))) return "insulation"; // incl. "ฉนวนยางม้วน" sheets
+  if (nameTokens.some((t) => t.includes("ม้วน"))) return "coil";
+  if (nameTokens[0]?.startsWith("ท่อ") && nameTokens.some((t) => /^[klm]$/.test(t))) return "straight";
+  return "fitting";
+}
+
+// Words that only say "copper pipe" (no fitting name): ท่อ K 1/2, ไทป์ L 3/8, ท่อม้วน เบอร์ 22 1/2 ...
+// "ทองแดง" alone also names fittings (ข้อต่อ ทองแดง), so it counts only next to "ท่อ".
+const PIPE_WORD_RE = /^(?:ท่อ(?:ทองแดง|ตรง|เส้นตรง|ม้วน(?:ทองแดง)?)?|ไทป์?|type|เส้นตรง|ตรง|ม้วน|coil|เบอร์|ขนาด|ยาว|เส้น)$/;
+const COIL_RE = /ม้วน|coil|เบอร์/;
+const PIECE_UNITS = new Set(["ตัว", "อัน", "ชิ้น"]);
+const INSULATION_RE = /ยาง|ฉนวน|หุ้ม|aeroflex|แอโร/;
+
 type Indexed = {
   product: Product;
+  family: Family;
   tokens: Set<string>; // code + name tokens
   text: string;
   code: string;
@@ -136,6 +155,7 @@ function indexOf(products: Product[]): Indexed[] {
       const name = tokenize(p.name);
       return {
         product: p,
+        family: familyOf(name),
         tokens: new Set(tokens),
         text: tokens.join(" "),
         code: compact(p.code),
@@ -182,7 +202,33 @@ function narrow<T>(items: T[], value: (t: T) => number): T[] {
   return items.filter((t) => value(t) === min);
 }
 
-export function matchProducts(query: string, products: Product[]): MatchResult {
+/**
+ * Copper pipe rules (only when the text names no fitting; insulation words keep AEROFLEX only):
+ * - K/L/M (เค, ไทป์ K, type K ...) or the unit "เส้น" -> straight pipe only (6m)
+ * - ม้วน / coil / เบอร์ or the unit "ม้วน" -> coil only
+ * - "ท่อ" never offers a fitting; a bare size ("1/2 10 เส้น") asks between the pipe types
+ * Returns the families to keep, or null = no pipe rule applies.
+ */
+function pipeFamilies(tokens: string[], soft: string[], unit: string | undefined, fittingText: string): Set<Family> | null {
+  const saysPipe = soft.some((t) => t.includes("ท่อ")); // ท่อ, ท่อแอร์ ...
+  const otherWords = soft.filter((t) => !PIPE_WORD_RE.test(t) && !(saysPipe && t === "ทองแดง"));
+  if (otherWords.some((t) => fittingText.includes(t))) return null; // ข้อต่อ, สามทาง, ข้องอ ...
+  if (soft.some((t) => INSULATION_RE.test(t))) return new Set(["insulation"]); // ยางหุ้มท่อ 1/2
+  const hasSize = tokens.some(isSize) || tokens.some((t) => /^\d+mm$/.test(t));
+  if (!saysPipe && (otherWords.length > 0 || !hasSize || (unit && PIECE_UNITS.has(unit)))) return null;
+
+  const coil = soft.some((t) => COIL_RE.test(t)) || unit === "ม้วน";
+  const typed = tokens.some((t) => /^[klm]$/.test(t));
+  const straightOnly = typed || unit === "เส้น" || soft.includes("เส้น");
+  if (coil && !straightOnly) return new Set(["coil"]);
+  if (straightOnly || unit) return new Set(["straight"]);
+  return new Set(["straight", "coil"]); // no type, no unit: ask K / L / M / ม้วน
+}
+
+const fittingTextCache = new WeakMap<Indexed[], string>();
+
+/** unit: the unit typed with the quantity ("10 เส้น" -> "เส้น"), when known. */
+export function matchProducts(query: string, products: Product[], unit?: string): MatchResult {
   const index = indexOf(products);
 
   // Exact product code (e.g. "AF-3438") wins outright.
@@ -200,9 +246,16 @@ export function matchProducts(query: string, products: Product[]): MatchResult {
   const hard = tokens.filter(isHard);
   const soft = tokens.filter((t) => !isHard(t));
   const typedSizes = splitTokens(normalized).filter(isSize).join(" ");
+  let fittingText = fittingTextCache.get(index);
+  if (fittingText === undefined) {
+    fittingText = index.filter((i) => i.family === "fitting").map((i) => i.text).join(" ");
+    fittingTextCache.set(index, fittingText);
+  }
+  const families = af ? null : pipeFamilies(tokens, soft, unit, fittingText);
 
   const scored = index
     .filter((i) => !af || i.afKey === af.key)
+    .filter((i) => !families || families.has(i.family))
     .filter((i) => hard.every((h) => hardTokenMatches(h, i)))
     .map((i) => ({ i, score: soft.filter((s) => i.text.includes(s)).length }))
     .filter((s) => af || hard.length > 0 || s.score > 0);
@@ -221,6 +274,11 @@ export function matchProducts(query: string, products: Product[]): MatchResult {
       top = narrow(exact, (i) => (i.sizes.join(" ") === typedSizes ? 0 : 1));
       top = narrow(top, (i) => extraSoft(soft, i));
     }
+  }
+  // Then the unit typed with the quantity ("10 เส้น" is not the ม้วน sheet), when some product has it.
+  if (top.length > 1 && unit) {
+    const sameUnit = top.filter((i) => i.product.unit === unit);
+    if (sameUnit.length > 0) top = sameUnit;
   }
   return top.length === 1
     ? { kind: "one", product: top[0].product }

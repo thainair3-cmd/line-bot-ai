@@ -37,12 +37,14 @@ import {
 import { COMPANIES, parseIssuer, type IssuerKey } from "./companies.ts";
 import { bookKey, searchBook, type Book, type BookEntry } from "./customer-book.ts";
 import { matchProducts, type Product } from "./match.ts";
+import { cleanQuery, parseOrderText } from "./order-parse.ts";
 import { formatBaht, formatQuantity } from "./pricing.ts";
 import {
   cleanName,
   isQuestion,
   parseQuantityAnswer,
   parseStaffOrder,
+  REPLACE_RE,
   splitStaffMessage,
   type StaffCommand,
   type StaffItem,
@@ -51,7 +53,8 @@ import {
 
 // ---- Types ----
 
-type PendingItem = { query: string; quantity: number | null; options: Product[] };
+/** at: replaces draft line `at` (0-based) once chosen ("แก้ 2 เป็น ..."), instead of adding at the end. */
+type PendingItem = { query: string; quantity: number | null; options: Product[]; at?: number };
 type NewOrder = { items: StaffItem[]; name?: string; forceNew?: boolean; info: CustomerDraft };
 
 export type StaffDraft = {
@@ -113,10 +116,10 @@ export const STAFF_REPLY = {
   noIssuer: 'ยังไม่ได้เลือกบริษัทผู้ออกใบค่ะ พิมพ์ "วู่จิน" หรือ "เครื่องเย็น" เพื่อเลือกและอนุมัติต่อได้เลยค่ะ',
   noProducts: "ขออภัยค่ะ ตอนนี้อ่านรายการสินค้าไม่ได้ชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ",
   unavailable: "ขออภัยค่ะ ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ",
-  useCommands: 'แก้ร่างด้วยคำสั่งได้เลยค่ะ: เพิ่ม <สินค้า จำนวน> | ลบ 2 | จำนวน 2=50 | ราคา 3=1200 | ส่วนลด ทั้งหมด=10% | ดู | ยกเลิก',
+  useCommands: 'แก้ร่างด้วยคำสั่งได้เลยค่ะ: เพิ่ม <สินค้า จำนวน> | แก้ 2 เป็น <สินค้า> | ลบ 2 | จำนวน 2=50 | ราคา 3=1200 | ส่วนลด ทั้งหมด=10% | ดู | ยกเลิก',
 } as const;
 const COMMAND_HELP =
-  "คำสั่ง: ส่วนลด ทั้งหมด=10% หรือ 1-2=23% | ราคา 3=1200 | จำนวน 2=50 | วู่จิน หรือ เครื่องเย็น (เลือกบริษัท) | อ้างอิง ข้อความ | เพิ่ม <สินค้า จำนวน> | ลบ 2 | แก้ลูกค้า | ดู | อนุมัติ | ยกเลิก";
+  "คำสั่ง: ส่วนลด ทั้งหมด=10% หรือ 1-2=23% | ราคา 3=1200 | จำนวน 2=50 | วู่จิน หรือ เครื่องเย็น (เลือกบริษัท) | อ้างอิง ข้อความ | เพิ่ม <สินค้า จำนวน> | แก้ 2 เป็น <สินค้า> | ลบ 2 | แก้ลูกค้า | ดู | อนุมัติ | ยกเลิก";
 const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const NOTHING_DONE = "ยังไม่ได้ทำคำสั่งใดในข้อความนี้ค่ะ";
 
@@ -341,18 +344,61 @@ function sameCustomer(d: StaffDraft, name: string): boolean {
 
 // ---- Items ----
 
-function addLine(d: StaffDraft, p: Product, quantity: number): void {
+function addLine(d: StaffDraft, p: Product, quantity: number, at?: number): void {
   const existing = d.items.find((i) => i.code === p.code && i.name === p.name);
   if (existing) existing.quantity += quantity;
   else if (d.items.length >= CART_MAX_LINES) throw new CommandError(`ร่างมีครบ ${CART_MAX_LINES} รายการแล้วค่ะ`);
-  else d.items.push({ code: p.code, name: p.name, unit: p.unit, quantity, unitPrice: p.price });
+  else d.items.splice(at ?? d.items.length, 0, { code: p.code, name: p.name, unit: p.unit, quantity, unitPrice: p.price });
+}
+
+/** "แก้ 2 เป็น K 3/8": new product on line `index`, same quantity unless a new one was typed. */
+function replaceLine(d: StaffDraft, index: number, query: string, options: Product[], quantity: number | null): void {
+  const old = d.items[index];
+  const qty = quantity ?? old.quantity;
+  d.items.splice(index, 1);
+  if (options.length === 1) {
+    addLine(d, options[0], qty, index);
+    const line = d.items.find((i) => i.code === options[0].code && i.name === options[0].name)!;
+    if (old.discountPercent !== undefined) line.discountPercent ??= old.discountPercent;
+  } else d.pending.unshift({ query, quantity: qty, options, at: index }); // asked next
+}
+
+/** "แก้เป็น <สินค้า>" / "แก้ 2 เป็น <สินค้า> [จำนวน]". */
+async function replaceItem(w: Work, text: string): Promise<void> {
+  const d = w.need();
+  const m = REPLACE_RE.exec(text);
+  const what = m?.[2].trim() ?? "";
+  const example = "รูปแบบไม่ถูกต้องค่ะ ตัวอย่าง: แก้เป็น K 1/2 หรือ แก้ 2 เป็น K 3/8 20 เส้น";
+  const parsed = parseOrderText(what);
+  if (!what || parsed.length > 1) throw new CommandError(example);
+  const item = parsed[0] ?? { query: cleanQuery(what), quantity: null };
+  if (!item.query) throw new CommandError(example);
+  const quantity = item.quantity ?? null;
+  if (quantity !== null && !(quantity > 0 && quantity <= 1_000_000)) throw new CommandError(`จำนวนของ “${item.query}” ไม่ถูกต้องค่ะ`);
+  const products = await w.deps.products();
+  if (!products) throw new CommandError(STAFF_REPLY.noProducts);
+  const found = matchProducts(item.query, products, item.unit);
+  if (found.kind === "none") throw new CommandError(`ไม่พบสินค้า “${item.query}” ในรายการค่ะ`);
+  const options = found.kind === "one" ? [found.product] : found.products;
+
+  if (m?.[1]) {
+    const n = Number(m[1]);
+    if (n < 1 || n > d.items.length) throw new CommandError(`ไม่มีรายการที่ ${n} ในร่างค่ะ`);
+    return replaceLine(d, n - 1, item.query, options, quantity);
+  }
+  // The item the bot is asking about right now ("มีหลายรายการค่ะ ..."), else the only line.
+  const p = d.pending[0];
+  if (p) d.pending[0] = { ...p, query: item.query, options, quantity: quantity ?? p.quantity };
+  else if (d.items.length === 1) replaceLine(d, 0, item.query, options, quantity);
+  else if (d.items.length === 0) throw new CommandError("ร่างยังไม่มีรายการสินค้าค่ะ");
+  else throw new CommandError(`ร่างมี ${d.items.length} รายการค่ะ จะแก้บรรทัดไหนคะ ตัวอย่าง: แก้ 2 เป็น ${item.query}`);
 }
 
 async function addItems(w: Work, d: StaffDraft, items: StaffItem[], strict: boolean): Promise<void> {
   const products = await w.deps.products();
   if (!products) throw new CommandError(STAFF_REPLY.noProducts);
   for (const item of items) {
-    const m = matchProducts(item.query, products);
+    const m = matchProducts(item.query, products, item.unit);
     if (m.kind === "none") {
       const msg = `ไม่พบสินค้า “${item.query}” ในรายการค่ะ`;
       if (strict) throw new CommandError(msg);
@@ -372,7 +418,7 @@ function settlePending(d: StaffDraft): void {
     const p = d.pending[0];
     if (p.options.length !== 1 || p.quantity === null) return;
     d.pending.shift();
-    addLine(d, p.options[0], p.quantity);
+    addLine(d, p.options[0], p.quantity, p.at);
   }
 }
 
@@ -380,8 +426,8 @@ function settlePending(d: StaffDraft): void {
 async function readOrder(w: Work, text: string): Promise<StaffOrder> {
   const products = (await w.deps.products()) ?? [];
   const o = parseStaffOrder(text, products);
-  const known = (q: string) => matchProducts(q, products).kind !== "none";
-  if (o.items.length > 0 && (o.unknown.length > 0 || o.items.some((i) => !known(i.query)))) {
+  const known = (q: string, unit?: string) => matchProducts(q, products, unit).kind !== "none";
+  if (o.items.length > 0 && (o.unknown.length > 0 || o.items.some((i) => !known(i.query, i.unit)))) {
     const read = (await w.deps.readOrder(text))?.filter((i) => i.query?.trim()) ?? [];
     if (read.length >= o.items.length && read.every((i) => known(i.query))) {
       o.items = read.map((i) => ({ query: i.query, quantity: i.quantity ?? o.each ?? null }));
@@ -432,7 +478,7 @@ function checkApprove(d: StaffDraft): IssuerKey {
 
 /** Adds run first, then edits, and deletes last, so line numbers are the ones on the draft shown. */
 const PHASE: Record<StaffCommand["name"], number> = {
-  ลูกค้า: 0, ลูกค้าใหม่: 0, เพิ่ม: 0, ส่วนลด: 1, ราคา: 1, จำนวน: 1, บริษัท: 1, อ้างอิง: 1, แก้ลูกค้า: 1, ลบ: 2, ดู: 3, อนุมัติ: 4, ยกเลิก: 4, pdf: 4,
+  ลูกค้า: 0, ลูกค้าใหม่: 0, เพิ่ม: 0, ส่วนลด: 1, ราคา: 1, จำนวน: 1, บริษัท: 1, อ้างอิง: 1, แก้รายการ: 1, แก้ลูกค้า: 1, ลบ: 2, ดู: 3, อนุมัติ: 4, ยกเลิก: 4, pdf: 4,
 };
 
 async function runCommand(w: Work, c: StaffCommand): Promise<void> {
@@ -494,6 +540,8 @@ async function runCommand(w: Work, c: StaffCommand): Promise<void> {
       d.items = d.items.filter((_, i) => !lines.has(i + 1));
       return;
     }
+    case "แก้รายการ":
+      return replaceItem(w, c.text);
     case "แก้ลูกค้า": {
       const d = w.need();
       if (!d.customer) throw new CommandError("ยังไม่ได้เลือกลูกค้าในร่างนี้ค่ะ");
@@ -815,4 +863,18 @@ export function addStaffItems(userId: string, rawText: string, items: OrderItem[
 /** The open draft, for "ตะกร้ามีอะไรบ้าง" style questions. */
 export function showStaffDraft(userId: string, deps: StaffDeps): Promise<PushMessage[] | null> {
   return guarded(async () => show(new Work(await deps.store.loadDraft(userId), deps), true));
+}
+
+/**
+ * Instead of the "hand over to staff" reply while a staff member has an open draft: say the message
+ * was not understood and repeat the open question (or the draft with its commands). null = no draft.
+ */
+export function staffNotUnderstood(userId: string, deps: StaffDeps): Promise<PushMessage[] | null> {
+  return guarded(async () => {
+    const draft = await deps.store.loadDraft(userId);
+    if (!draft) return null;
+    const w = new Work(draft, deps);
+    w.notes.push(`ยังไม่เข้าใจข้อความนี้ค่ะ ร่างใบเสนอราคายังอยู่ ไม่ได้เปลี่ยนอะไร\n${STAFF_REPLY.useCommands}`);
+    return show(w);
+  });
 }

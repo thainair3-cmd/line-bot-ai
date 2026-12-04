@@ -19,7 +19,7 @@ import type { Product } from "./match";
 import { adminDeps, queueQuoteRequest } from "./admin-redis";
 import { sendDraftToAdminGroup, type PushMessage } from "./admin";
 import { isStaff, staffDeps } from "./staff-redis";
-import { STAFF_REPLY, addStaffItems, handleStaffRegistration, handleStaffText, showStaffDraft } from "./staff";
+import { STAFF_REPLY, addStaffItems, handleStaffRegistration, handleStaffText, showStaffDraft, staffNotUnderstood } from "./staff";
 import {
   continueCheckout,
   isEditCustomer,
@@ -171,6 +171,14 @@ async function handleStaffChat(
   else if (action?.action === "price") {
     const products = await productsPromise;
     reply = products ? formatPriceReply(action.items, products).slice(0, LINE_TEXT_MAX_LENGTH) : PRODUCTS_UNAVAILABLE;
+  }
+  // Staff are not handed over to staff: with a draft open, say so and repeat the open question.
+  if (reply === DEFAULT_REPLY) {
+    const draftReply = await staffNotUnderstood(userId, deps);
+    if (draftReply) {
+      console.log("STAFF_NOT_UNDERSTOOD", { geminiAction: action?.action ?? "none" });
+      return { messages: draftReply, save: noSave };
+    }
   }
   return {
     messages: [reply],

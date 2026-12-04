@@ -7,7 +7,8 @@ import { QTY_UNIT_RE, SEPARATOR_RE, UNITS, cleanQuery, parseOrderText } from "./
 
 // ---- Orders ----
 
-export type StaffItem = { query: string; quantity: number | null };
+/** unit: typed with the quantity ("10 เส้น"), helps tell straight pipe from coil. */
+export type StaffItem = { query: string; quantity: number | null; unit?: string };
 export type StaffOrder = {
   items: StaffItem[];
   /** Lines that look like products but were not understood. */
@@ -24,7 +25,7 @@ export type StaffOrder = {
 const QUESTION_LINE_RE =
   /(?:ไหม|มั้ย|เท่าไหร่|เท่าไร|หรือเปล่า|รึเปล่า|ยังไง|อย่างไร|อะไร(?:บ้าง)?|กี่(?:บาท|วัน|โมง|เส้น|ม้วน|เมตร))\s*(?:นะ)?(?:ค่ะ|คะ|ครับ|จ๊ะ)?\s*$|[?？]/m;
 const EACH_RE = new RegExp(String.raw`(?:อย่าง|รายการ)ละ\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(?:${UNITS})?`);
-const COMMAND_LIKE_RE = /[=%]|^(?:ส่วนลด|ลด|ราคา|อนุมัติ|ยกเลิก|อ้างอิง|เพิ่ม|ลบ|จำนวน|แก้)/;
+const COMMAND_LIKE_RE = /[=%]|^(?:ส่วนลด|ลด|ราคา|อนุมัติ|ยกเลิก|อ้างอิง|เพิ่ม|ลบ|จำนวน|แก้|เปลี่ยน)/;
 
 const toNumber = (s: string) => Number(s.replace(/,/g, ""));
 export const cleanName = (s: string) =>
@@ -73,7 +74,7 @@ export function parseStaffOrder(text: string, products: Product[]): StaffOrder {
     } else if (quantities.length > 0) {
       itemLines++;
       hasQuantity = true;
-      for (const i of parseOrderText(line)) out.items.push({ query: i.query, quantity: i.quantity ?? null });
+      for (const i of parseOrderText(line)) out.items.push({ query: i.query, quantity: i.quantity ?? null, unit: i.unit });
       // Text after the last quantity is not part of any item: report it instead of dropping it.
       const last = quantities[quantities.length - 1];
       const tail = cleanQuery(line.slice(last.index + last[0].length));
@@ -112,7 +113,7 @@ export function parseStaffOrder(text: string, products: Product[]): StaffOrder {
   out.names = out.names.filter(Boolean);
   out.isOrder =
     !QUESTION_LINE_RE.test(text) &&
-    out.items.some((i) => matchProducts(i.query, products).kind !== "none") &&
+    out.items.some((i) => matchProducts(i.query, products, i.unit).kind !== "none") &&
     (hasQuantity || itemLines >= 2 || out.names.length === 1);
   return out;
 }
@@ -132,7 +133,7 @@ export function parseQuantityAnswer(text: string): { quantity: number; all: bool
 // ---- Commands (no "#": they apply to the staff member's open draft) ----
 
 export type StaffCommandName =
-  | "ส่วนลด" | "ราคา" | "จำนวน" | "บริษัท" | "อ้างอิง" | "เพิ่ม" | "ลบ" | "แก้ลูกค้า" | "ลูกค้า" | "ลูกค้าใหม่" | "ดู" | "อนุมัติ" | "ยกเลิก" | "pdf";
+  | "ส่วนลด" | "ราคา" | "จำนวน" | "บริษัท" | "อ้างอิง" | "เพิ่ม" | "ลบ" | "แก้รายการ" | "แก้ลูกค้า" | "ลูกค้า" | "ลูกค้าใหม่" | "ดู" | "อนุมัติ" | "ยกเลิก" | "pdf";
 /** shortIssuer: just "วู่จิน" / "เครื่องเย็น" without "บริษัท". */
 export type StaffCommand = { name: StaffCommandName; args: string; text: string; shortIssuer?: true };
 
@@ -140,16 +141,19 @@ const ISSUER = Object.values(COMPANIES)
   .map((c) => `(?:${c.aliases.source})`)
   .join("|");
 const LINES = String.raw`(?:ทั้งหมด|\d+(?:\s*-\s*\d+)?)`;
+// "แก้เป็น K 1/2" / "เปลี่ยนเป็น ..." / "แก้ 2 เป็น K 3/8" / "แก้รายการที่ 2 เป็น ...": replace a line's product.
+const REPLACE = String.raw`(?:แก้(?:ไข)?|เปลี่ยน)\s*(?:รายการ(?:ที่)?\s*)?(?:\d+\s*)?เป็น`;
+export const REPLACE_RE = /^(?:แก้(?:ไข)?|เปลี่ยน)\s*(?:รายการ(?:ที่)?\s*)?(\d+)?\s*เป็น\s*([\s\S]*)$/;
 // "ราคา 3=1200" is a command; "ราคา L 1/2 เท่าไหร่" is a question. "บริษัท วู่จิน" chooses the issuer;
 // "บริษัท เครื่องเย็นสยาม จำกัด" is a customer.
 const VALUE_COMMANDS = String.raw`(?:ส่วนลด\s*(?:${LINES}|=)|(?:ราคา|จำนวน)\s*${LINES}\s*=)`;
 const ISSUER_COMMAND = String.raw`บริษัท\s*(?:ไทยแน่\s*)?(?:${ISSUER})(?=\s|$|จำกัด|ค่ะ|ครับ)`;
 const START_RE = new RegExp(
-  String.raw`^(?:${VALUE_COMMANDS}|${ISSUER_COMMAND}|อ้างอิง(?=\s|$|[:：])|เพิ่ม(?=\s|$)|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่(?=\s|[:：])|ลูกค้า(?=\s|[:：])|(?:ดู|อนุมัติ|ยกเลิก)(?:ค่ะ|ครับ)?(?=\s|$)|pdf\s*BQ)`,
+  String.raw`^(?:${VALUE_COMMANDS}|${ISSUER_COMMAND}|อ้างอิง(?=\s|$|[:：])|เพิ่ม(?=\s|$)|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|${REPLACE}|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่(?=\s|[:：])|ลูกค้า(?=\s|[:：])|(?:ดู|อนุมัติ|ยกเลิก)(?:ค่ะ|ครับ)?(?=\s|$)|pdf\s*BQ)`,
   "i",
 );
 const INLINE_RE = new RegExp(
-  String.raw`${VALUE_COMMANDS}|(?<=\s)(?:${ISSUER_COMMAND}|อ้างอิง(?=\s)|เพิ่ม(?=\s)|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่(?=\s)|ลูกค้า(?=\s)|(?:ดู|อนุมัติ|ยกเลิก)(?=\s|$))`,
+  String.raw`${VALUE_COMMANDS}|(?<=\s)(?:${ISSUER_COMMAND}|อ้างอิง(?=\s)|เพิ่ม(?=\s)|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|${REPLACE}|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่(?=\s)|ลูกค้า(?=\s)|(?:ดู|อนุมัติ|ยกเลิก)(?=\s|$))`,
   "gi",
 );
 // Inside "อ้างอิง <free text>" only unmistakable commands end the text.
@@ -157,7 +161,7 @@ const INLINE_AFTER_REFERENCE_RE = new RegExp(
   String.raw`(?<=\s)(?:(?:ส่วนลด|ราคา|จำนวน)\s*${LINES}\s*=|${ISSUER_COMMAND}|อนุมัติ\s*$)`,
   "gi",
 );
-const NEXT_COMMAND = String.raw`(?:${VALUE_COMMANDS}|${ISSUER_COMMAND}|อ้างอิง\s|เพิ่ม\s|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้า(?:ใหม่)?\s|(?:ดู|อนุมัติ|ยกเลิก)(?:ค่ะ|ครับ)?(?=\s|$)|${ISSUER})`;
+const NEXT_COMMAND = String.raw`(?:${VALUE_COMMANDS}|${ISSUER_COMMAND}|อ้างอิง\s|เพิ่ม\s|ลบ\s*(?:รายการ(?:ที่)?\s*)?\d|${REPLACE}|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้า(?:ใหม่)?\s|(?:ดู|อนุมัติ|ยกเลิก)(?:ค่ะ|ครับ)?(?=\s|$)|${ISSUER})`;
 // "วู่จิน" counts only on its own: "วู่จิน อยู่ที่ไหน" is a question, "สยาม วู่จิน จำกัด" a customer.
 const SHORT_ISSUER = String.raw`(?:ไทยแน่\s*)?(?:${ISSUER})(?:\s*(?:นะ)?(?:ค่ะ|คะ|ครับ))?`;
 const SHORT_START_RE = new RegExp(String.raw`^${SHORT_ISSUER}\s*(?=$|${NEXT_COMMAND})`, "i");
@@ -169,6 +173,7 @@ const SHORT_AFTER_TEXT_RE = new RegExp(String.raw`(?<=\s)${NOT_AFTER_COMPANY}${S
 const NAME_RE = /^(ส่วนลด|ราคา|จำนวน|บริษัท|อ้างอิง|เพิ่ม|ลบ|แก้(?:ไข)?(?:ข้อมูล)?ลูกค้า|ลูกค้าใหม่|ลูกค้า|ดู|อนุมัติ|ยกเลิก|pdf)\s*[:：]?\s*([\s\S]*)$/i;
 
 function toCommand(text: string): StaffCommand {
+  if (REPLACE_RE.test(text)) return { name: "แก้รายการ", args: text, text };
   const m = NAME_RE.exec(text);
   if (!m) return { name: "บริษัท", args: text, text, shortIssuer: true };
   const name = (m[1].startsWith("แก้") ? "แก้ลูกค้า" : m[1].toLowerCase()) as StaffCommandName;
@@ -192,7 +197,7 @@ export function splitStaffMessage(text: string): { commands: StaffCommand[]; res
     if (inCommand && /^ดู\s+\S/.test(line) && ![...line.matchAll(INLINE_RE)].some((m) => m.index > 0)) inCommand = false;
     for (;;) {
       const re = inCommand && /^อ้างอิง/.test(line) ? INLINE_AFTER_REFERENCE_RE : INLINE_RE;
-      const freeText = !inCommand || /^(?:อ้างอิง|เพิ่ม|ลูกค้า|แก้)/.test(line);
+      const freeText = !inCommand || /^(?:อ้างอิง|เพิ่ม|ลูกค้า|แก้|เปลี่ยน)/.test(line);
       const next = [...line.matchAll(re), ...line.matchAll(freeText ? SHORT_AFTER_TEXT_RE : SHORT_INLINE_RE)]
         .filter((m) => m.index > 0)
         .sort((a, b) => a.index - b.index)[0];

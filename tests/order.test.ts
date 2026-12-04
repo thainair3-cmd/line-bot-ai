@@ -18,8 +18,8 @@ const MESSAGE = "ขอราคา L 1/2 10 เส้น กับยาง 343
 
 test("แยกรายการโดยไม่ใช้ AI: ข้อความจริงที่เคยได้ DEFAULT_REPLY", () => {
   assert.deepEqual(parseOrderText(MESSAGE), [
-    { query: "L 1/2", quantity: 10 },
-    { query: "ยาง 3438", quantity: 100 },
+    { query: "L 1/2", quantity: 10, unit: "เส้น" },
+    { query: "ยาง 3438", quantity: 100, unit: "เส้น" },
   ]);
 });
 
@@ -39,15 +39,15 @@ test("ข้อความนี้ต้องได้ ST-013 × 10 และ
 
 test("ตัวแยก: , / และ / ขึ้นบรรทัด / หน่วยต่าง ๆ / จำนวนมีจุลภาค / จำนวนมาก่อน", () => {
   assert.deepEqual(parseOrderText("สั่ง M 1/2 5 เส้น, สามทาง 4 หุน 20 ตัว และ ยาง 1414 1,000 เส้นค่ะ"), [
-    { query: "M 1/2", quantity: 5 },
-    { query: "สามทาง 4 หุน", quantity: 20 },
-    { query: "ยาง 1414", quantity: 1000 },
+    { query: "M 1/2", quantity: 5, unit: "เส้น" },
+    { query: "สามทาง 4 หุน", quantity: 20, unit: "ตัว" },
+    { query: "ยาง 1414", quantity: 1000, unit: "เส้น" },
   ]);
   assert.deepEqual(parseOrderText("เอา L 1/2 2 เส้น\nK 1/2 3 เส้น"), [
-    { query: "L 1/2", quantity: 2 },
-    { query: "K 1/2", quantity: 3 },
+    { query: "L 1/2", quantity: 2, unit: "เส้น" },
+    { query: "K 1/2", quantity: 3, unit: "เส้น" },
   ]);
-  assert.deepEqual(parseOrderText("เอา 10 เส้น L 1/2"), [{ query: "L 1/2", quantity: 10 }]);
+  assert.deepEqual(parseOrderText("เอา 10 เส้น L 1/2"), [{ query: "L 1/2", quantity: 10, unit: "เส้น" }]);
   assert.deepEqual(parseOrderText("ส่งกี่วันคะ"), []);
 });
 

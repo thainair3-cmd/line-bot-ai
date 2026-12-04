@@ -6,7 +6,7 @@ import type { OrderItem } from "./cart-ops.ts";
 
 export const UNITS = "เส้น|ม้วน|ตัว|แผ่น|อัน|ชิ้น";
 // A quantity followed by a unit: "10 เส้น", "1,000 เส้น", "2.5 ม้วน". Not the "2" of "1/2 เส้น".
-export const QTY_UNIT_RE = new RegExp(String.raw`(?<![\d/.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(?:${UNITS})`, "g");
+export const QTY_UNIT_RE = new RegExp(String.raw`(?<![\d/.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(${UNITS})`, "g");
 // Item separators: กับ, และ, new line, comma (but not the thousands comma in "1,000").
 export const SEPARATOR_RE = /\s*(?:กับ|และ|\n|,(?!\d{3}(?!\d)))\s*/;
 // Request words and polite particles that are not part of the product description.
@@ -33,7 +33,7 @@ export function parseOrderText(text: string): OrderItem[] {
         query = cleanQuery(segment.slice(m.index + m[0].length, nextStart));
       }
       prevEnd = m.index + m[0].length;
-      if (query && quantity > 0) items.push({ query, quantity });
+      if (query && quantity > 0) items.push({ query, quantity, unit: m[2] });
     });
   }
   return items;
@@ -53,9 +53,9 @@ export type RuleAction = { action: "add" | "price"; items: OrderItem[] };
  * Returns null unless at least one product can actually be matched.
  */
 export function ruleBasedAction(text: string, products: Product[]): RuleAction | null {
-  const found = (q: string) => matchProducts(q, products).kind !== "none";
+  const found = (q: string, unit?: string) => matchProducts(q, products, unit).kind !== "none";
   const items = parseOrderText(text);
-  if (items.length > 0 && items.some((i) => found(i.query))) return { action: "add", items };
+  if (items.length > 0 && items.some((i) => found(i.query, i.unit))) return { action: "add", items };
   const priceQuery = parsePriceQuestion(text);
   if (priceQuery && found(priceQuery)) return { action: "price", items: [{ query: priceQuery }] };
   return null;
